@@ -35,6 +35,45 @@ linear_double_bwd, conv_double_bwd, insNormNRelu_double_bwd, avgPool_bwd, crossE
 
 from utils_flex import build_global_group_mask, fuse_params_with_mask,split_half_snd_dim,recover_params,set_random_seed
 
+def validate_mask(mask):
+    active = [i for i, keep in enumerate(mask) if keep == 1]
+    if any(keep not in (0, 1) for keep in mask) or not active:
+        raise ValueError('fuse_mask_list must contain 0/1 and at least one 1')
+    if active != list(range(active[0], active[-1] + 1)):
+        raise ValueError('active fuse lanes must be contiguous')
+    return active
+
+def resolve_fuse_mask(args):
+    """Resolve either the legacy explicit mask or the K/family shorthand."""
+    mask = getattr(args, 'fuse_mask_list', None)
+    k = getattr(args, 'K', None)
+    family = getattr(args, 'family', None)
+
+    if k is None and family is None:
+        if mask is None:
+            raise ValueError('Specify --fuse_mask_list or both --K and --family')
+        validate_mask(mask)
+        return mask
+
+    if k is None or family is None:
+        raise ValueError('--K and --family must be specified together')
+    if not isinstance(k, int) or isinstance(k, bool) or k < 1:
+        raise ValueError('--K must be a positive integer')
+    if family not in ('1-0', '1-1'):
+        raise ValueError('--family must be 1-0 or 1-1')
+
+    generated = [1] * k
+    if family == '1-0':
+        generated += [0] * k
+
+    if mask is not None:
+        validate_mask(mask)
+        if list(mask) != generated:
+            raise ValueError('--fuse_mask_list conflicts with --K/--family')
+        return mask
+    return generated
+
+
 def view_falf_fst_dim(weights, Fuse, bwd_Fuse):
     """
     从完整 Fuse 权重中保留前 bwd_Fuse 个 Fuse。
@@ -138,6 +177,15 @@ def pack_expert_groups(trajectories, fuse_mask_list, target_epoch):
 
 
 def main(args):
+    if args.fuse_mask_list is None:
+        args.fuse_mask_list = resolve_fuse_mask(args)
+
+    validate_mask(args.fuse_mask_list)
+    # args.Fuse = str(len(args.fuse_mask_list))
+    # FP32 Tensor Core/TF32 policy: set once before model creation or training.
+    torch.backends.cudnn.allow_tf32 = args.TensorCore
+    torch.backends.cuda.matmul.allow_tf32 = args.TensorCore
+    print(f"TensorCore: {args.TensorCore}")
     args.model = 'ConvNet' # conv file 目前写死比较好。
     fuse_mask_list = args.fuse_mask_list 
     bwd_Fuse = sum(fuse_mask_list)
@@ -816,9 +864,26 @@ def main(args):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Parameter Processing')
-    parser.add_argument(   '--fuse_mask_list',   type=int,   nargs='+',       required=True,        help='fuse mask list, e.g. 1 1 0')
+    # parser.add_argument(   '--fuse_mask_list',   type=int,   nargs='+',       required=True,        help='fuse mask list, e.g. 1 1 0')
+    parser.add_argument(
+    '--fuse_mask_list',
+    type=int,
+    nargs='+',
+    default=None,
+    help='fuse mask list, e.g. 1 1 0'
+    )
     parser.add_argument('--Fuse', type=str, default="1", help='num of models being stacked')
     parser.add_argument('--v_fuse', action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument('--TensorCore', '--use-tc',
+                        action=argparse.BooleanOptionalAction, default=False,
+                        help='use tensor core or not')
+    parser.add_argument('--datalayout', type=str, choices=('b_f', 'f_f'),
+                        default='b_f', help='activation layout (f_f: ConvNet/ResNet18 only)') # 本项目一定是layout版本。只是防止报错
+    parser.add_argument('--K', '--k', dest='K', type=int, default=None,
+                        help='parallelism: number of active backward lanes')
+    parser.add_argument('--family', choices=('1-0', '1-1'), default=None,
+                        help='1-1: K ones; 1-0: K ones followed by K zeros')
+ 
     parser.add_argument('--use-barrier', dest='use_barrier', action=argparse.BooleanOptionalAction, default=False, help='use explicit cuda.synchronize timing')
     parser.add_argument('--split-fwd-barrier', action=argparse.BooleanOptionalAction, default=False, help='split timing of fwd & bwd')
     parser.add_argument('--AccTest', type=bool, default=False, help='num of models being stacked')

@@ -20,7 +20,7 @@ MAX_FUSE=0                  # 0: continue until CUDA OOM; N > 0: stop at K=N
 MASK_FAMILY="both"          # "1-1": all ones; "1-0": K ones then K zeros; "both": both families
 LOG_NAME=""                 # Optional user suffix; implementation is always included in output dir
 START_K=1                    # First K to test (inclusive); CLI --start-k overrides
-FLEX_IMPL="layout"           # layout or conv; CLI --impl overrides; --file selects a custom script
+FLEX_IMPL="layout"           # layout, conv, or both; CLI --impl overrides; --file selects a custom script
 IMPL_EXPLICIT=0             # Track explicit --impl so stale FLEX_FILE env cannot override it
 CUSTOM_FLEX_FILE=""          # Optional manual override of actual script path (CLI --file preferred)
 
@@ -53,7 +53,7 @@ while (( $# > 0 )); do
     --start-k=*|--start=*)
       START_K="${1#*=}"; shift ;;
     --impl|--implementation)
-      if (( $# < 2 )); then echo '[ERROR] --impl requires conv or layout' >&2; exit 2; fi
+      if (( $# < 2 )); then echo '[ERROR] --impl requires conv, layout, or both' >&2; exit 2; fi
       FLEX_IMPL="$2"; IMPL_EXPLICIT=1; shift 2 ;;
     --impl=*|--implementation=*)
       FLEX_IMPL="${1#*=}"; IMPL_EXPLICIT=1; shift ;;
@@ -88,10 +88,10 @@ while (( $# > 0 )); do
       LOG_NAME="${1#*=}"
       shift ;;
     -h|--help)
-      printf 'Usage: bash %s [--start-k N] [--impl conv|layout] [--file PYTHON.py] [--max-fuse N] [--family 1-1|1-0|both] [--name LABEL]\n' "${0##*/}"
+      printf 'Usage: bash %s [--start-k N] [--impl conv|layout|both] [--file PYTHON.py] [--max-fuse N] [--family 1-1|1-0|both] [--name LABEL]\n' "${0##*/}"
       printf '  --start-k N: start sweep at K=N (default 1, inclusive)\n'
-      printf '  --impl: conv selects *_conv.py; layout selects *_conv_datalayout.py (default layout)\n'
-      printf '  --file: exact custom .py file; overrides --impl and FLEX_FILE env (if set)\n'
+      printf '  --impl: conv=*_conv.py; layout=*_conv_datalayout.py; both=run both independently (default layout)\n'
+      printf '  --file: exact custom .py file for a single implementation; incompatible with --impl both\n'
       printf '  Selection precedence: --file > explicit --impl > FLEX_FILE env > default layout\n'
       printf '  --max-fuse N: last K, 0 means stop on OOM (default 0)\n'
       printf '  1-1: masks [1], [1 1], [1 1 1], ...\n'
@@ -129,8 +129,8 @@ if [[ ! "$START_K" =~ ^[1-9][0-9]*$ ]]; then
   echo '[ERROR] START_K / --start-k must be a positive integer' >&2; exit 2
 fi
 case "$FLEX_IMPL" in
-  conv|layout) ;;
-  *) echo '[ERROR] --impl must be conv or layout' >&2; exit 2 ;;
+  conv|layout|both) ;;
+  *) echo '[ERROR] --impl must be conv, layout, or both' >&2; exit 2 ;;
 esac
 if [[ ! "$MAX_FUSE" =~ ^(0|[1-9][0-9]*)$ ]]; then
   echo '[ERROR] MAX_FUSE must be a nonnegative integer' >&2; exit 2
@@ -142,21 +142,46 @@ for setting in LOAD_ALL SPLIT_FWD_BARRIER; do
   fi
 done
 
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+# A two-implementation sweep runs conv and layout sequentially. Each implementation
+# has its OWN K progression and OOM stop for every selected mask family.
+if [[ "$FLEX_IMPL" == both ]]; then
+  if [[ -n "$CUSTOM_FLEX_FILE" ]]; then
+    echo '[ERROR] --file cannot be used with --impl both; the two standard Python files are selected automatically' >&2
+    exit 2
+  fi
+  IMPLEMENTATIONS=(conv layout)
+else
+  IMPLEMENTATIONS=("$FLEX_IMPL")
+fi
+# Preserve any FLEX_FILE environment override for the single-impl legacy mode.
+ENV_FLEX_FILE="${FLEX_FILE:-}"
+MULTI_IMPL=0
+if (( ${#IMPLEMENTATIONS[@]} > 1 )); then MULTI_IMPL=1; fi
+
+# All state used by the sweep is implementation-local (other than the cleanup
+# path). This prevents a first-implementation OOM from stopping the second.
+run_implementation() {
+  local FLEX_IMPL="$1"
+  local SELECTED_FILE FILE_SOURCE FLEX_FILE ACTUAL_IMPL FLEX_SHA256
+  local LOG_DIR LOG_FILE CSV_FILE RUN_TAG RUN_TIME LOG_SUFFIX
+  local RUN_STATUS='' k family mode
+  local CURRENT_TMP=''
+  local SCRIPT_DIR
+  SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 # Selection precedence: --file > explicit --impl > FLEX_FILE env > default layout.
 # This is the EXACT Python program used for every run and printed into CMD.
 if [[ -n "$CUSTOM_FLEX_FILE" ]]; then
   SELECTED_FILE="$CUSTOM_FLEX_FILE"
   FILE_SOURCE="--file"
-elif (( IMPL_EXPLICIT == 1 )); then
+elif (( IMPL_EXPLICIT == 1 || MULTI_IMPL == 1 )); then
   if [[ "$FLEX_IMPL" == conv ]]; then
     SELECTED_FILE="${SCRIPT_DIR}/distill_flexFuse_timeTest_conv.py"
   else
     SELECTED_FILE="${SCRIPT_DIR}/distill_flexFuse_timeTest_conv_datalayout.py"
   fi
   FILE_SOURCE="explicit --impl"
-elif [[ -n "${FLEX_FILE:-}" ]]; then
-  SELECTED_FILE="$FLEX_FILE"
+elif [[ -n "$ENV_FLEX_FILE" ]]; then
+  SELECTED_FILE="$ENV_FLEX_FILE"
   FILE_SOURCE="FLEX_FILE environment"
 else
   if [[ "$FLEX_IMPL" == conv ]]; then
@@ -196,7 +221,12 @@ fi
 # One timestamp for the output folder and its files; LOG_DIR can still override.
 RUN_TIME="$(date '+%Y%m%d_%H%M%S')"
 LOG_SUFFIX="${LOG_NAME:+_${LOG_NAME}}"
-LOG_DIR="${LOG_DIR:-testlog_scalability_${ACTUAL_IMPL}${LOG_SUFFIX}_${RUN_TIME}}"
+# Keep each implementation in its own directory even when LOG_DIR is overridden.
+if [[ -n "${LOG_DIR:-}" ]]; then
+  if (( MULTI_IMPL == 1 )); then LOG_DIR="${LOG_DIR}/${ACTUAL_IMPL}"; fi
+else
+  LOG_DIR="testlog_scalability_${ACTUAL_IMPL}${LOG_SUFFIX}_${RUN_TIME}"
+fi
 BUFFER_PATH="${BUFFER_PATH:-/scratch/yguo25/files/mtt-distillation/buffer}"
 DATA_PATH="${DATA_PATH:-/scratch/yguo25/files/mtt-distillation/dataset}"
 mkdir -p -- "$LOG_DIR"
@@ -428,12 +458,22 @@ for family in "${FAMILIES[@]}"; do
   echo "[INFO] Finished family: $family"
 done
 
-{
-  printf '============================================================\n'
-  printf 'CONV FLEX MASK UNTIL OOM SWEEP END\n'
-  printf 'SWEEP_END_STATUS: COMPLETE\n'
-  printf 'END_TIME: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')"
-  printf '============================================================\n'
-} >> "$LOG_FILE"
-echo "[DONE] $LOG_FILE"
-echo "[DONE] $CSV_FILE"
+  {
+    printf '============================================================\n'
+    printf 'CONV FLEX MASK UNTIL OOM SWEEP END\n'
+    printf 'SWEEP_END_STATUS: COMPLETE\n'
+    printf 'END_TIME: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')"
+    printf '============================================================\n'
+  } >> "$LOG_FILE"
+  echo "[DONE] $LOG_FILE"
+  echo "[DONE] $CSV_FILE"
+  cleanup
+  CURRENT_TMP=''
+  trap - EXIT
+}
+
+for selected_impl in "${IMPLEMENTATIONS[@]}"; do
+  echo "[INFO] ===== START IMPLEMENTATION: $selected_impl ====="
+  run_implementation "$selected_impl"
+  echo "[INFO] ===== FINISHED IMPLEMENTATION: $selected_impl ====="
+done

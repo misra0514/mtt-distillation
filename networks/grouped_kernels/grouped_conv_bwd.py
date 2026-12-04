@@ -3,14 +3,10 @@
 conv_bwd(x, weight, grad_output, stride=1, padding=1, dilation=1, groups=1)
 returns grad_x [G,B,C,H,W], grad_weight [G,O,C,R,S], grad_bias [G,O].
 
-This single-file build contains the layout adapters, measured selector
-rules, and width-only Winograd implementation. It requires PyTorch and Triton.
-v27 adds opt-in first-backward candidates for ResNet stride-2 convolutions.
-v28 adds opt-in packed 3x3/s1 BMM and lower-workspace 3x3/s2 schedules.
-v29 adds an opt-in direct dW for B=1 and 4x4 stride-1 activations.
-v30 adds opt-in fused and spatial-major BMM dX for 4x4 stride-1 activations.
-v31 adds opt-in RGB 7x7/s2/p3 dX and dW/dB schedules for ResNet stems.
-v32 adds packed BMM and a compact dW kernel for the 2x2 ResNet layer4.
+The v26 providers remain the default. Set tensor_core=True to use the tiled
+Triton providers on NVIDIA SM80+. The default Tensor Core mode is TF32x3;
+precision="tf32" opts into one rounded TF32 product per dot. The new providers
+also accept precision="ieee" with tensor_core=False for a matched control.
 
 v26 uses measured group-first Torch, per-group Torch, and small dense
 overrides. "custom_auto" exposes the v24 selector.
@@ -74,6 +70,25 @@ import operator
 import torch
 import triton
 import triton.language as tl
+
+
+@triton.jit
+def _round_tf32(a):
+    return tl.inline_asm_elementwise(
+        "cvt.rna.tf32.f32 $0, $1;", "=r,f", [a], tl.int32, True, 1
+    ).to(tl.float32, bitcast=True)
+
+
+@triton.jit
+def _dot_fp32(a, b, acc, PRECISION: tl.constexpr, B_ROUNDED: tl.constexpr = False):
+    # Triton 3.1 can pass FP32 bits directly to a TF32 MMA. Round once per
+    # loaded operand tile to avoid the bias of truncating the significand.
+    if PRECISION == "tf32":
+        a = _round_tf32(a)
+        if not B_ROUNDED:
+            b = _round_tf32(b)
+    return tl.dot(a, b, acc, input_precision=PRECISION)
+
 
 # Width-only Winograd dX
 
@@ -485,7 +500,10 @@ def _gx_fold(Z,DX,G:tl.constexpr,B:tl.constexpr,BATCH,
 def _gx_gemm_batch_chunk(D,W,Z,B:tl.constexpr,BSTART,
                          ACTIVE_B:tl.constexpr,MAX_B:tl.constexpr,
                          C:tl.constexpr,O:tl.constexpr,HW:tl.constexpr,
-                         BM:tl.constexpr,BN:tl.constexpr,BK:tl.constexpr):
+                         BM:tl.constexpr,BN:tl.constexpr,BK:tl.constexpr,
+                         PRECISION:tl.constexpr="ieee", PACKED_D:tl.constexpr=False,
+                         DX=None, CENTER_H:tl.constexpr=0, CENTER_W:tl.constexpr=0,
+                         OUTPUT_Q:tl.constexpr=0):
     """Z[c,r,s,b,p] = sum_o W[o,c,r,s] * dY[b,o,p].
 
     Unlike ``_gx_gemm``, N contains several whole batches.  Keeping whole
@@ -504,11 +522,25 @@ def _gx_gemm_batch_chunk(D,W,Z,B:tl.constexpr,BSTART,
         oc=block*BK+kk
         weights=tl.load(W+(g*O+oc[None,:])*C*9+crs[:,None],
                         (crs[:,None]<C*9)&(oc[None,:]<O),0.0)
-        dy=tl.load(D+((g*B+batch[None,:])*O+oc[:,None])*HW+pos[None,:],
-                   (oc[:,None]<O)&(n[None,:]<active_n),0.0)
-        acc=tl.dot(weights,dy,acc,input_precision="ieee")
-    tl.store(Z+(g*C*9+crs[:,None])*max_n+n[None,:],acc,
-             (crs[:,None]<C*9)&(n[None,:]<active_n))
+        if PACKED_D:
+            d_offset = (g * O + oc[:, None]) * max_n + n[None, :]
+        else:
+            d_offset = ((g * B + batch[None, :]) * O + oc[:, None]) * HW + pos[None, :]
+        dy=tl.load(D+d_offset,(oc[:,None]<O)&(n[None,:]<active_n),0.0)
+        acc=_dot_fp32(weights,dy,acc,PRECISION)
+    valid = (crs[:, None] < C * 9) & (n[None, :] < active_n)
+    if CENTER_H > 0:
+        # At even/even input pixels only the center tap contributes.
+        ci, tap = crs // 9, crs % 9
+        row = ci * 8 + tap - (tap > 4).to(tl.int32)
+        tl.store(Z + (g * C * 8 + row[:, None]) * max_n + n[None, :],
+                 acc, valid & (tap[:, None] != 4))
+        pos_y, pos_x = 2 * (pos // OUTPUT_Q), 2 * (pos % OUTPUT_Q)
+        dst = ((g * B + batch[None, :]) * C + ci[:, None]) * (CENTER_H * CENTER_W)
+        dst += pos_y[None, :] * CENTER_W + pos_x[None, :]
+        tl.store(DX + dst, acc, valid & (tap[:, None] == 4))
+    else:
+        tl.store(Z+(g*C*9+crs[:,None])*max_n+n[None,:],acc,valid)
 
 
 @triton.jit
@@ -787,8 +819,7 @@ def _s2_gx_parity(D,WGT,DX,B:tl.constexpr,C:tl.constexpr,O:tl.constexpr,
 @triton.jit
 def _pw_s2_gx(D,WGT,DX,B:tl.constexpr,C:tl.constexpr,O:tl.constexpr,
               H:tl.constexpr,WI:tl.constexpr,P:tl.constexpr,Q:tl.constexpr,
-              BM:tl.constexpr,BN:tl.constexpr,BK:tl.constexpr,
-              FILL_HOLES:tl.constexpr=False):
+              BM:tl.constexpr,BN:tl.constexpr,BK:tl.constexpr):
     """Compute only sampled dX locations; the launcher zeros the holes."""
     tile=tl.program_id(0);g=tl.program_id(1)
     nall:tl.constexpr=B*P*Q
@@ -804,218 +835,9 @@ def _pw_s2_gx(D,WGT,DX,B:tl.constexpr,C:tl.constexpr,O:tl.constexpr,
         dy=tl.load(D+((g*B+batch[None,:])*O+oc[:,None])*(P*Q)+pos[None,:],
                    (oc[:,None]<O)&(n[None,:]<nall),0.0)
         acc=tl.dot(weight,dy,acc,input_precision="ieee")
-    out = DX+((g*B+batch[None,:])*C+ci[:,None])*(H*WI)+(py[None,:]*2)*WI+px[None,:]*2
-    valid = (ci[:,None]<C)&(n[None,:]<nall)
-    tl.store(out,acc,valid)
-    if FILL_HOLES:
-        has_x = px[None,:]*2+1 < WI
-        has_y = py[None,:]*2+1 < H
-        tl.store(out+1,0.0,valid&has_x)
-        tl.store(out+WI,0.0,valid&has_y)
-        tl.store(out+WI+1,0.0,valid&has_y&has_x)
-
-
-@triton.jit
-def _resnet_pack_dy(DY, PACKED, FIRST, B:tl.constexpr, O:tl.constexpr,
-                    SPATIAL:tl.constexpr, K:tl.constexpr, BLOCK:tl.constexpr):
-    group = tl.program_id(1)
-    i = tl.program_id(0)*BLOCK+tl.arange(0,BLOCK)
-    channel = i//K
-    batch_pos = i%K
-    batch = FIRST+batch_pos//SPATIAL
-    pos = batch_pos%SPATIAL
-    value = tl.load(DY+((group*B+batch)*O+channel)*SPATIAL+pos,channel<O,0.0)
-    tl.store(PACKED+group*O*K+i,value,channel<O)
-
-
-@triton.jit
-def _resnet_pack_patches(X, COLS, FIRST, B:tl.constexpr, C:tl.constexpr,
-                         H:tl.constexpr, W:tl.constexpr, P:tl.constexpr,
-                         Q:tl.constexpr, R:tl.constexpr, PAD:tl.constexpr,
-                         K:tl.constexpr, BLOCK:tl.constexpr,
-                         STRIDE:tl.constexpr=2, CHANNELS:tl.constexpr=0,
-                         CHANNEL_FIRST=0):
-    NC:tl.constexpr = C if CHANNELS == 0 else CHANNELS
-    group = tl.program_id(1)
-    i = tl.program_id(0)*BLOCK+tl.arange(0,BLOCK)
-    col = i//K
-    channel = col//(R*R)
-    pos = i%K
-    batch = FIRST+pos//(P*Q)
-    py = pos//Q%P
-    px = pos%Q
-    iy = STRIDE*py+col//R%R-PAD
-    ix = STRIDE*px+col%R-PAD
-    value = tl.load(X+((group*B+batch)*C+CHANNEL_FIRST+channel)*H*W+iy*W+ix,
-                    (channel<NC)&(iy>=0)&(iy<H)&(ix>=0)&(ix<W),0.0)
-    tl.store(COLS+group*NC*R*R*K+i,value,channel<NC)
-
-
-@triton.jit
-def _resnet_fold_dx(COLS, DX, FIRST, B:tl.constexpr, C:tl.constexpr,
-                    H:tl.constexpr, W:tl.constexpr, P:tl.constexpr,
-                    Q:tl.constexpr, R:tl.constexpr, PAD:tl.constexpr,
-                    K:tl.constexpr, ACTIVE_B:tl.constexpr, BLOCK:tl.constexpr,
-                    STRIDE:tl.constexpr=2, CHANNELS:tl.constexpr=0,
-                    CHANNEL_FIRST=0, SPATIAL_MAJOR:tl.constexpr=False):
-    # One thread owns each input position. Visit just the taps that can
-    # reach it, including the stride-2 holes when R=1.
-    NC:tl.constexpr = C if CHANNELS == 0 else CHANNELS
-    group = tl.program_id(1)
-    i = tl.program_id(0)*BLOCK+tl.arange(0,BLOCK)
-    local_batch = i//(NC*H*W)
-    channel = i//(H*W)%NC
-    iy = i//W%H
-    ix = i%W
-    valid = local_batch<ACTIVE_B
-    row_offset = (iy+PAD)%STRIDE
-    col_offset = (ix+PAD)%STRIDE
-    acc = tl.full((BLOCK,),0.0,tl.float32)
-    for ry in tl.static_range((R+STRIDE-1)//STRIDE):
-        rr = STRIDE*ry+row_offset
-        py = (iy+PAD-rr)//STRIDE
-        for rx in tl.static_range((R+STRIDE-1)//STRIDE):
-            ss = STRIDE*rx+col_offset
-            px = (ix+PAD-ss)//STRIDE
-            row = channel*R*R+rr*R+ss
-            col = local_batch*P*Q+py*Q+px
-            if SPATIAL_MAJOR:
-                offset = (group*K+col)*(NC*R*R)+row
-            else:
-                offset = (group*NC*R*R+row)*K+col
-            mask = valid&(rr<R)&(ss<R)&(py>=0)&(py<P)&(px>=0)&(px<Q)
-            acc += tl.load(COLS+offset,mask,0.0)
-    out = ((group*B+FIRST+local_batch)*C+CHANNEL_FIRST+channel)*H*W+iy*W+ix
-    tl.store(DX+out,acc,valid)
-
-
-@triton.jit
-def _layer4_fused_dx(DY, WEIGHT, DX, PARTIAL, B:tl.constexpr, C:tl.constexpr,
-                     O:tl.constexpr, SPLIT:tl.constexpr, BM:tl.constexpr,
-                     BN:tl.constexpr, BK:tl.constexpr):
-    spatial_tile = tl.program_id(0)
-    ci = tl.program_id(1)*BM + tl.arange(0,BM)
-    group = tl.program_id(2)//SPLIT
-    split = tl.program_id(2)%SPLIT
-    n = spatial_tile*BN + tl.arange(0,BN)
-    batch, pos = n//16, n%16
-    iy, ix = pos//4, pos%4
-    k = tl.arange(0,BK)
-    blocks_per_split:tl.constexpr = (O+SPLIT*BK-1)//(SPLIT*BK)
-    acc = tl.zeros((BM,BN),tl.float32)
-    # Keep the nine taps for an output-channel block together. The dY values
-    # and neighboring native OIHW coefficients can be reused through cache.
-    for block in range(blocks_per_split*9):
-        oc = (split*blocks_per_split+block//9)*BK+k
-        tap = block%9
-        py, px = iy+1-tap//3, ix+1-tap%3
-        valid = (n<B*16)&(py>=0)&(py<4)&(px>=0)&(px<4)
-        d = tl.load(DY+((group*B+batch[None,:])*O+oc[:,None])*16
-                    +py[None,:]*4+px[None,:],
-                    (oc[:,None]<O)&valid[None,:],0.0)
-        w = tl.load(WEIGHT+((group*O+oc[None,:])*C+ci[:,None])*9+tap,
-                    (ci[:,None]<C)&(oc[None,:]<O),0.0)
-        acc = tl.dot(w,d,acc,input_precision="ieee")
-    mask = (ci[:,None]<C)&(n[None,:]<B*16)
-    off = (batch[None,:]*C+ci[:,None])*16+pos[None,:]
-    if SPLIT == 1:
-        tl.store(DX+group*B*C*16+off,acc,mask)
-    else:
-        tl.store(PARTIAL+(group*SPLIT+split)*B*C*16+off,acc,mask)
-
-
-@triton.jit
-def _layer4_finish_dx(PARTIAL, DX, COUNT:tl.constexpr, SPLIT:tl.constexpr,
-                      BLOCK:tl.constexpr):
-    group = tl.program_id(1)
-    i = tl.program_id(0)*BLOCK+tl.arange(0,BLOCK)
-    acc = tl.zeros((BLOCK,),tl.float32)
-    for split in tl.static_range(SPLIT):
-        acc += tl.load(PARTIAL+(group*SPLIT+split)*COUNT+i,i<COUNT,0.0)
-    tl.store(DX+group*COUNT+i,acc,i<COUNT)
-
-
-@triton.jit
-def _tiny2_split_positions(tile):
-    # Turn the last two spatial axes (row, column) into four tensors.
-    left,right = tl.split(tile)
-    top_left,bottom_left = tl.split(left)
-    top_right,bottom_right = tl.split(right)
-    return top_left,top_right,bottom_left,bottom_right
-
-
-@triton.jit
-def _tiny2_valid_dw(X, DY, DW, B:tl.constexpr, C:tl.constexpr, O:tl.constexpr,
-                    MO:tl.constexpr, NI:tl.constexpr, BK:tl.constexpr):
-    group = tl.program_id(1)
-    nci:tl.constexpr = (C+NI-1)//NI
-    first_oc = tl.program_id(0)//nci*MO
-    first_ci = tl.program_id(0)%nci*NI
-    out_idx = tl.arange(0,MO*4)
-    in_idx = tl.arange(0,NI*4)
-    out_channel = first_oc+out_idx//4
-    in_channel = first_ci+in_idx//4
-    kk = tl.arange(0,BK)
-    acc = tl.zeros((MO*4,NI*4),tl.float32)
-    # Four positions per channel become adjacent GEMM rows/columns. Only
-    # real input/output position pairs are computed, with K=B.
-    for block in range((B+BK-1)//BK):
-        batch = block*BK+kk
-        dout = tl.load(DY+((group*B+batch[None,:])*O+out_channel[:,None])*4
-                       +out_idx[:,None]%4,
-                       (out_channel[:,None]<O)&(batch[None,:]<B),0.0)
-        xin = tl.load(X+((group*B+batch[:,None])*C+in_channel[None,:])*4
-                      +in_idx[None,:]%4,
-                      (in_channel[None,:]<C)&(batch[:,None]<B),0.0)
-        acc = tl.dot(dout,xin,acc,input_precision="ieee")
-
-    # [out_channel, in_channel, dy_row, dy_col, x_row, x_col].
-    pairs = tl.permute(tl.reshape(acc,(MO,2,2,NI,2,2)),(0,3,1,2,4,5))
-    x0,x1,x2,x3 = _tiny2_split_positions(pairs)
-    d0x0,d1x0,d2x0,d3x0 = _tiny2_split_positions(x0)
-    d0x1,d1x1,d2x1,d3x1 = _tiny2_split_positions(x1)
-    d0x2,d1x2,d2x2,d3x2 = _tiny2_split_positions(x2)
-    d0x3,d1x3,d2x3,d3x3 = _tiny2_split_positions(x3)
-
-    # A pair maps to (input position - output position + 1). Reduce the
-    # pairs that share a tap before writing OIHW, without a global 16-plane
-    # intermediate. Interleave eight taps to coalesce the output stores.
-    center = (d0x0+d1x1)+(d2x2+d3x3)
-    taps_0246 = tl.join(tl.join(d3x0,center),tl.join(d2x1,d1x2))
-    taps_1357 = tl.join(tl.join(d2x0+d3x1,d0x1+d2x3),
-                        tl.join(d1x0+d3x2,d0x2+d1x3))
-    taps = tl.reshape(tl.join(taps_0246,taps_1357),(MO,NI,8))
-    oc = first_oc+tl.arange(0,MO)
-    ci = first_ci+tl.arange(0,NI)
-    off = ((group*O+oc[:,None])*C+ci[None,:])*9
-    valid = (oc[:,None]<O)&(ci[None,:]<C)
-    tl.store(DW+off[:,:,None]+tl.arange(0,8)[None,None,:],taps,valid[:,:,None])
-    tl.store(DW+off+8,d0x3,valid)
-
-
-@triton.jit
-def _dense_4x4_dw(X, DY, DW, C:tl.constexpr, O:tl.constexpr,
-                  BLOCK_O:tl.constexpr, BLOCK_CRS:tl.constexpr):
-    """One output tile reduces all 16 positions and writes final OIHW dW."""
-    group = tl.program_id(1)
-    tile = tl.program_id(0)
-    tiles_o:tl.constexpr = (O+BLOCK_O-1)//BLOCK_O
-    oc = (tile%tiles_o)*BLOCK_O+tl.arange(0,BLOCK_O)
-    crs = (tile//tiles_o)*BLOCK_CRS+tl.arange(0,BLOCK_CRS)
-    pos = tl.arange(0,16)
-
-    ci = crs//9
-    tap = crs%9
-    iy = pos[:,None]//4+tap[None,:]//3-1
-    ix = pos[:,None]%4+tap[None,:]%3-1
-    x_offset = (group*C+ci[None,:])*16+iy*4+ix
-    x_mask = (ci[None,:]<C)&(iy>=0)&(iy<4)&(ix>=0)&(ix<4)
-    x_values = tl.load(X+x_offset,x_mask,0.0)
-    dy_values = tl.load(DY+(group*O+oc[:,None])*16+pos[None,:],
-                        oc[:,None]<O,0.0)
-    dw_values = tl.dot(dy_values,x_values,input_precision="ieee")
-    dw_offset = (group*O+oc[:,None])*(C*9)+crs[None,:]
-    tl.store(DW+dw_offset,dw_values,(oc[:,None]<O)&(ci[None,:]<C))
+    tl.store(DX+((g*B+batch[None,:])*C+ci[:,None])*(H*WI)+
+             (py[None,:]*2)*WI+px[None,:]*2,acc,
+             (ci[:,None]<C)&(n[None,:]<nall))
 
 
 @triton.jit
@@ -1066,156 +888,18 @@ def _direct_dw_finish(PDW,DW,O:tl.constexpr,NCOLS:tl.constexpr,
     tl.store(DW+g*O*NCOLS+i,acc,valid)
 
 
-@triton.jit
-def _stem7_pack_image_weights(W, PACKED, FIRST, N:tl.constexpr,
-                              B:tl.constexpr, O:tl.constexpr,
-                              BLOCK:tl.constexpr):
-    i = tl.program_id(0)*BLOCK+tl.arange(0,BLOCK)
-    per_image:tl.constexpr = O*147
-    group = (FIRST+i//per_image)//B
-    valid = i<N*per_image
-    v = tl.load(W+group*per_image+i%per_image,valid,0.0)
-    tl.store(PACKED+i,v,valid)
-
-
-@triton.jit
-def _stem7_dx_phase(D, W, DX, B:tl.constexpr, O:tl.constexpr,
-                    H:tl.constexpr, WI:tl.constexpr, P:tl.constexpr,
-                    Q:tl.constexpr, Y_PHASE:tl.constexpr, X_PHASE:tl.constexpr,
-                    BN:tl.constexpr, BK:tl.constexpr):
-    # One thread tile owns a parity sub-grid. Each dY read feeds the three
-    # RGB accumulators, with no channel padding or materialized tap columns.
-    hh:tl.constexpr = (H+1-Y_PHASE)//2
-    ww:tl.constexpr = (WI+1-X_PHASE)//2
-    y0:tl.constexpr = 1-Y_PHASE
-    x0:tl.constexpr = 1-X_PHASE
-    rows:tl.constexpr = 4-y0
-    cols:tl.constexpr = 4-x0
-    oc_blocks:tl.constexpr = (O+BK-1)//BK
-    g = tl.program_id(1)
-    n = tl.program_id(0)*BN+tl.arange(0,BN)
-    batch, pos = n//(hh*ww), n%(hh*ww)
-    iy, ix = 2*(pos//ww)+Y_PHASE, 2*(pos%ww)+X_PHASE
-    dy_base = ((g*B+batch[None,:])*O)*(P*Q)
-    k = tl.arange(0,BK)
-    a0 = tl.zeros((BK,BN),tl.float32)
-    a1 = tl.zeros((BK,BN),tl.float32)
-    a2 = tl.zeros((BK,BN),tl.float32)
-    for block in range(rows*cols*oc_blocks):
-        tap = block//oc_blocks
-        rr = y0+2*(tap//cols)
-        ss = x0+2*(tap%cols)
-        oc = (block%oc_blocks)*BK+k
-        py, px = (iy+3-rr)//2, (ix+3-ss)//2
-        valid = (batch<B)&(py>=0)&(py<P)&(px>=0)&(px<Q)
-        dy = tl.load(D+dy_base+oc[:,None]*(P*Q)+py[None,:]*Q+px[None,:],
-                     (oc[:,None]<O)&valid[None,:],0.0)
-        off = (g*O+oc)*147+rr*7+ss
-        w0 = tl.load(W+off,oc<O,0.0)
-        w1 = tl.load(W+off+49,oc<O,0.0)
-        w2 = tl.load(W+off+98,oc<O,0.0)
-        a0 = tl.fma(dy,w0[:,None],a0)
-        a1 = tl.fma(dy,w1[:,None],a1)
-        a2 = tl.fma(dy,w2[:,None],a2)
-    out = DX+(g*B+batch)*3*H*WI+iy*WI+ix
-    tl.store(out,tl.sum(a0,axis=0),batch<B)
-    tl.store(out+H*WI,tl.sum(a1,axis=0),batch<B)
-    tl.store(out+2*H*WI,tl.sum(a2,axis=0),batch<B)
-
-
-@triton.jit
-def _stem7_dx_parity(D, W, DX, B:tl.constexpr, O:tl.constexpr, H:tl.constexpr,
-                     WI:tl.constexpr, P:tl.constexpr, Q:tl.constexpr,
-                     BN:tl.constexpr, BK:tl.constexpr):
-    phase = tl.program_id(2)
-    if phase==0:
-        _stem7_dx_phase(D,W,DX,B,O,H,WI,P,Q,0,0,BN,BK)
-    elif phase==1:
-        if WI>1:
-            _stem7_dx_phase(D,W,DX,B,O,H,WI,P,Q,0,1,BN,BK)
-    elif phase==2:
-        if H>1:
-            _stem7_dx_phase(D,W,DX,B,O,H,WI,P,Q,1,0,BN,BK)
-    else:
-        if H>1 and WI>1:
-            _stem7_dx_phase(D,W,DX,B,O,H,WI,P,Q,1,1,BN,BK)
-
-
-@triton.jit
-def _stem7_dw_db_split(X, DY, DW, DB, PARTIAL, B:tl.constexpr,
-                        O:tl.constexpr, H:tl.constexpr, WI:tl.constexpr,
-                        P:tl.constexpr, Q:tl.constexpr, SPLIT:tl.constexpr,
-                        BM:tl.constexpr, BN:tl.constexpr, BK:tl.constexpr):
-    tiles_n:tl.constexpr = (147+BN-1)//BN
-    blocks:tl.constexpr = (B*P*Q+BK-1)//BK
-    tile = tl.program_id(0)
-    gs = tl.program_id(1)
-    g, part = gs//SPLIT, gs%SPLIT
-    # Partition integral BK blocks so no split is empty, including odd tails.
-    each:tl.constexpr = blocks//SPLIT
-    extra:tl.constexpr = blocks%SPLIT
-    lo = part*each+tl.minimum(part,extra)
-    hi = lo+each+tl.where(part<extra,1,0)
-    oc = tile//tiles_n*BM+tl.arange(0,BM)
-    crs = tile%tiles_n*BN+tl.arange(0,BN)
-    ci = crs//49
-    ry, rx = (crs%49)//7, crs%7
-    kk = tl.arange(0,BK)
-    acc = tl.zeros((BM,BN),tl.float32)
-    bias = tl.zeros((BM,),tl.float32)
-    for block in range(lo,hi):
-        k = block*BK+kk
-        batch, pos = k//(P*Q), k%(P*Q)
-        dy = tl.load(DY+((g*B+batch[None,:])*O+oc[:,None])*(P*Q)+pos[None,:],
-                     (oc[:,None]<O)&(batch[None,:]<B),0.0)
-        iy = 2*(pos[:,None]//Q)+ry[None,:]-3
-        ix = 2*(pos[:,None]%Q)+rx[None,:]-3
-        x = tl.load(X+((g*B+batch[:,None])*3+ci[None,:])*H*WI+iy*WI+ix,
-                    (batch[:,None]<B)&(crs[None,:]<147)&
-                    (iy>=0)&(iy<H)&(ix>=0)&(ix<WI),0.0)
-        acc = tl.dot(dy,x,acc,input_precision="ieee")
-        if tile%tiles_n==0:
-            bias += tl.sum(dy,axis=1)
-    valid = (oc[:,None]<O)&(crs[None,:]<147)
-    if SPLIT==1:
-        tl.store(DW+(g*O+oc[:,None])*147+crs[None,:],acc,valid)
-        if tile%tiles_n==0:
-            tl.store(DB+g*O+oc,bias,oc<O)
-    else:
-        tl.store(PARTIAL+(gs*O+oc[:,None])*148+crs[None,:],acc,valid)
-        if tile%tiles_n==0:
-            tl.store(PARTIAL+(gs*O+oc)*148+147,bias,oc<O)
-
-
-@triton.jit
-def _stem7_dw_db_finish(PARTIAL, DW, DB, O:tl.constexpr, SPLIT:tl.constexpr,
-                         BLOCK:tl.constexpr, REDUCE:tl.constexpr):
-    g = tl.program_id(1)
-    i = tl.program_id(0)*BLOCK+tl.arange(0,BLOCK)
-    acc = tl.zeros((REDUCE,BLOCK),tl.float32)
-    rr = tl.arange(0,REDUCE)
-    for base in range((SPLIT+REDUCE-1)//REDUCE):
-        part = base*REDUCE+rr
-        off = (g*SPLIT+part[:,None])*O*148+i[None,:]
-        acc += tl.load(PARTIAL+off,(part[:,None]<SPLIT)&(i[None,:]<O*148),0.0)
-    value = tl.sum(acc,axis=0)
-    oc, col = i//148, i%148
-    tl.store(DW+(g*O+oc)*147+col,value,(oc<O)&(col<147))
-    tl.store(DB+g*O+oc,value,(oc<O)&(col==147))
-
-
 def _validate_general(x,weight,d,stride,padding,dilation,groups):
     if x.ndim!=5 or weight.ndim!=5 or d.ndim!=5:
         raise ValueError("expected 5D group-first tensors")
     g,b,c,h,w=x.shape;o=weight.shape[1];r,s=weight.shape[-2:]
     sh,sw=_pair(stride);ph,pw=_pair(padding);dh,dw=_pair(dilation)
+    if min(sh,sw,dh,dw)<1 or min(ph,pw)<0:
+        raise ValueError("invalid stride, padding or dilation")
     p,q=_output_hw(h,w,r,s,(sh,sw),(ph,pw),(dh,dw))
     if (min(g,b,c,o,h,w,r,s,p,q)<1 or
             tuple(weight.shape)!=(g,o,c,r,s) or
             tuple(d.shape)!=(g,b,o,p,q)):
         raise ValueError("inconsistent group-first convolution shapes")
-    if min(sh,sw,dh,dw)<1 or min(ph,pw)<0:
-        raise ValueError("invalid stride, padding or dilation")
     if operator.index(groups) not in (1,g):
         raise ValueError("groups must be 1 or the group-first G dimension")
     if (g>65535 or max(x.numel(),weight.numel(),d.numel())>=2**31):
@@ -1305,7 +989,7 @@ def grad_x_batch_chunk_workspace(x,max_bytes=WORKSPACE_LIMIT_BYTES):
 
 
 def launch_grad_x_batch_chunked(d,weight,dx,workspace,
-                                bm=32,bn=64,bk=16,warps=4):
+                                bm=32,bn=64,bk=16,warps=4,*,precision="ieee"):
     """Direct dX with one contraction/fold pair per G/B workspace chunk."""
     g,b,o,h,w=d.shape;c=weight.shape[2]
     gc=workspace.shape[0]
@@ -1322,7 +1006,7 @@ def launch_grad_x_batch_chunked(d,weight,dx,workspace,
             grid=(triton.cdiv(c*9,bm)*triton.cdiv(active_n,bn),active_g)
             _gx_gemm_batch_chunk[grid](
                 dd,ww,workspace,b,bstart,active_b,max_b,c,o,h*w,
-                bm,bn,bk,num_warps=warps,num_stages=2)
+                bm,bn,bk,precision,num_warps=warps,num_stages=2)
             count=active_g*active_b*c*h*w
             _gx_fold_batch_chunk[(triton.cdiv(count,128),)](
                 workspace,out,b,bstart,active_g,active_b,max_b,c,h,w,128,
@@ -1496,15 +1180,14 @@ def launch_s2_grad_x_parity(d,weight,dx,bm=32,bn=64,bk=16,warps=4):
                 num_warps=warps,num_stages=2)
 
 
-def launch_pointwise_s2_grad_x(d,weight,dx,bm=32,bn=64,bk=16,warps=4,*,fill_holes=False):
+def launch_pointwise_s2_grad_x(d,weight,dx,bm=32,bn=64,bk=16,warps=4):
     """Zero unsampled positions, then contract and scatter sampled dX."""
     g,b,o,p,q=d.shape;_,_,c,h,w=dx.shape
     if tuple(weight.shape)!=(g,o,c,1,1):
         raise ValueError("pointwise dX requires weight=[G,O,C,1,1]")
-    if not fill_holes:
-        dx.zero_()
+    dx.zero_()
     grid=(triton.cdiv(c,bm)*triton.cdiv(b*p*q,bn),g)
-    _pw_s2_gx[grid](d,weight,dx,b,c,o,h,w,p,q,bm,bn,bk,fill_holes,
+    _pw_s2_gx[grid](d,weight,dx,b,c,o,h,w,p,q,bm,bn,bk,
                     num_warps=warps,num_stages=2)
 
 
@@ -1974,7 +1657,8 @@ def _wg_f4_pack_weight_dx(W,U,G:tl.constexpr,C:tl.constexpr,O:tl.constexpr,
 
 @triton.jit
 def _wg_f4_dx_gemm(U,V,M,C:tl.constexpr,O:tl.constexpr,NT:tl.constexpr,
-                   BM:tl.constexpr,BN:tl.constexpr,BK:tl.constexpr):
+                   BM:tl.constexpr,BN:tl.constexpr,BK:tl.constexpr,
+                   PRECISION:tl.constexpr="ieee"):
     """M[z,c,tile] = U[z,c,o] @ V[z,o,tile]."""
     tile=tl.program_id(0);g=tl.program_id(1);z=tl.program_id(2)
     nn:tl.constexpr=(NT+BN-1)//BN
@@ -1986,7 +1670,7 @@ def _wg_f4_dx_gemm(U,V,M,C:tl.constexpr,O:tl.constexpr,NT:tl.constexpr,
                   (ci[:,None]<C)&(oc[None,:]<O),0)
         b=tl.load(V+((g*36+z)*O+oc[:,None])*NT+n[None,:],
                   (oc[:,None]<O)&(n[None,:]<NT),0)
-        acc=tl.dot(a,b,acc,input_precision="ieee")
+        acc=_dot_fp32(a,b,acc,PRECISION)
     tl.store(M+((g*36+z)*C+ci[:,None])*NT+n[None,:],acc,
              (ci[:,None]<C)&(n[None,:]<NT))
 
@@ -2030,27 +1714,84 @@ def _wg_f4_dx_output(M,DX,START,G:tl.constexpr,B:tl.constexpr,
 
 @triton.jit
 def _wg_f4_gemm(V,E,U,C:tl.constexpr,O:tl.constexpr,NT:tl.constexpr,
-                ADD:tl.constexpr,BM:tl.constexpr,BN:tl.constexpr,BK:tl.constexpr):
-    tile=tl.program_id(0);g=tl.program_id(1);z=tl.program_id(2)
+                ADD:tl.constexpr,BM:tl.constexpr,BN:tl.constexpr,BK:tl.constexpr,
+                PRECISION:tl.constexpr="ieee", SPLIT:tl.constexpr=1,
+                CORR=None, COMPENSATE:tl.constexpr=False):
+    tile=tl.program_id(0);g=tl.program_id(1)
+    if SPLIT == 1:
+        z=tl.program_id(2);part=0
+    else:
+        z=tl.program_id(2)%36;part=tl.program_id(2)//36
     nc:tl.constexpr=(C+BN-1)//BN
     oc=tile//nc*BM+tl.arange(0,BM);ci=tile%nc*BN+tl.arange(0,BN)
     kk=tl.arange(0,BK);acc=tl.zeros((BM,BN),tl.float32)
-    for block in range((NT+BK-1)//BK):
-        k=block*BK+kk
+    for block in range(tl.cdiv(NT,SPLIT*BK)):
+        k=(block*SPLIT+part)*BK+kk
         a=tl.load(E+((g*36+z)*O+oc[:,None])*NT+k[None,:],(oc[:,None]<O)&(k[None,:]<NT),0)
         b=tl.load(V+((g*36+z)*C+ci[None,:])*NT+k[:,None],(ci[None,:]<C)&(k[:,None]<NT),0)
-        acc=tl.dot(a,b,acc,input_precision="ieee")
-    dst=U+((g*36+z)*O+oc[:,None])*C+ci[None,:]
+        acc=_dot_fp32(a,b,acc,PRECISION)
+    offset=(((g*SPLIT+part)*36+z)*O+oc[:,None])*C+ci[None,:]
+    dst=U+offset
     mask=(oc[:,None]<O)&(ci[None,:]<C)
-    if ADD:acc+=tl.load(dst,mask,0)
+    if COMPENSATE:
+        correction = tl.zeros((BM,BN),tl.float32)
+        if ADD:
+            old = tl.load(dst,mask,0.)
+            delta = acc - tl.load(CORR+offset,mask,0.)
+            acc = old + delta
+            correction = (acc-old)-delta
+        tl.store(CORR+offset,correction,mask)
+    elif ADD:
+        acc+=tl.load(dst,mask,0)
     tl.store(dst,acc,mask)
 
 
 @triton.jit
+def _wg_f4_reduce_splits(U, N:tl.constexpr, SPLIT:tl.constexpr, BLOCK:tl.constexpr):
+    i=tl.program_id(0)*BLOCK+tl.arange(0,BLOCK)
+    group=tl.program_id(1)
+    src=U+group*SPLIT*N+i
+    acc=tl.zeros((BLOCK,),tl.float32)
+    for part in tl.static_range(SPLIT):
+        acc+=tl.load(src+part*N,i<N,0.)
+    # Every CTA owns disjoint coefficients and writes back to split zero.
+    tl.store(src,acc,i<N)
+
+
+@triton.jit
+def _wg_f4_bias_chunk(E, DB, O:tl.constexpr, NT:tl.constexpr,
+                      ADD:tl.constexpr, BLOCK:tl.constexpr):
+    channel, group = tl.program_id(0), tl.program_id(1)
+    tile = tl.arange(0,BLOCK)
+    # Component (1,1) of A dY A^T is the sum of the 16 output pixels.
+    src = E + ((group*36+7)*O+channel)*NT + tile
+    value = tl.sum(tl.load(src,tile<NT,0.),0)
+    target = DB + group*O + channel
+    if ADD:
+        value += tl.load(target)
+    tl.store(target,value)
+
+
+@triton.jit
+def _wg_f4_store_weight(DWOUT, CORR, i, value, valid,
+                        SPATIAL_MERGE:tl.constexpr, ADD:tl.constexpr):
+    if SPATIAL_MERGE:
+        correction = tl.zeros(value.shape, tl.float32)
+        if ADD:
+            old = tl.load(DWOUT+i, valid, 0.)
+            delta = value - tl.load(CORR+i, valid, 0.)
+            value = old + delta
+            correction = (value-old)-delta
+        tl.store(CORR+i, correction, valid)
+    tl.store(DWOUT+i, value, valid)
+
+
+@triton.jit
 def _wg_f4_inverse(U,DWOUT,G:tl.constexpr,C:tl.constexpr,O:tl.constexpr,
-                   BLOCK:tl.constexpr):
+                   BLOCK:tl.constexpr,SPLIT:tl.constexpr=1,
+                   CORR=None, SPATIAL_MERGE:tl.constexpr=False, ADD:tl.constexpr=False):
     i=tl.program_id(0)*BLOCK+tl.arange(0,BLOCK);g=i//(O*C);j=i%(O*C)
-    valid=i<G*O*C;base=U+g*36*O*C+j;step:tl.constexpr=O*C
+    valid=i<G*O*C;base=U+g*SPLIT*36*O*C+j;step:tl.constexpr=O*C
     u00=tl.load(base+ 0*step,valid,0);u01=tl.load(base+ 1*step,valid,0);u02=tl.load(base+ 2*step,valid,0);u03=tl.load(base+ 3*step,valid,0);u04=tl.load(base+ 4*step,valid,0);u05=tl.load(base+ 5*step,valid,0)
     u10=tl.load(base+ 6*step,valid,0);u11=tl.load(base+ 7*step,valid,0);u12=tl.load(base+ 8*step,valid,0);u13=tl.load(base+ 9*step,valid,0);u14=tl.load(base+10*step,valid,0);u15=tl.load(base+11*step,valid,0)
     u20=tl.load(base+12*step,valid,0);u21=tl.load(base+13*step,valid,0);u22=tl.load(base+14*step,valid,0);u23=tl.load(base+15*step,valid,0);u24=tl.load(base+16*step,valid,0);u25=tl.load(base+17*step,valid,0)
@@ -2060,15 +1801,15 @@ def _wg_f4_inverse(U,DWOUT,G:tl.constexpr,C:tl.constexpr,O:tl.constexpr,
     t00=.25*u00-(u10+u20)/6+(u30+u40)/24;t01=.25*u01-(u11+u21)/6+(u31+u41)/24;t02=.25*u02-(u12+u22)/6+(u32+u42)/24;t03=.25*u03-(u13+u23)/6+(u33+u43)/24;t04=.25*u04-(u14+u24)/6+(u34+u44)/24;t05=.25*u05-(u15+u25)/6+(u35+u45)/24
     t10=(-u10+u20)/6+(u30-u40)/12;t11=(-u11+u21)/6+(u31-u41)/12;t12=(-u12+u22)/6+(u32-u42)/12;t13=(-u13+u23)/6+(u33-u43)/12;t14=(-u14+u24)/6+(u34-u44)/12;t15=(-u15+u25)/6+(u35-u45)/12
     t20=-(u10+u20)/6+(u30+u40)/6+u50;t21=-(u11+u21)/6+(u31+u41)/6+u51;t22=-(u12+u22)/6+(u32+u42)/6+u52;t23=-(u13+u23)/6+(u33+u43)/6+u53;t24=-(u14+u24)/6+(u34+u44)/6+u54;t25=-(u15+u25)/6+(u35+u45)/6+u55
-    tl.store(DWOUT+i*9+0,.25*t00-(t01+t02)/6+(t03+t04)/24,valid)
-    tl.store(DWOUT+i*9+1,(-t01+t02)/6+(t03-t04)/12,valid)
-    tl.store(DWOUT+i*9+2,-(t01+t02)/6+(t03+t04)/6+t05,valid)
-    tl.store(DWOUT+i*9+3,.25*t10-(t11+t12)/6+(t13+t14)/24,valid)
-    tl.store(DWOUT+i*9+4,(-t11+t12)/6+(t13-t14)/12,valid)
-    tl.store(DWOUT+i*9+5,-(t11+t12)/6+(t13+t14)/6+t15,valid)
-    tl.store(DWOUT+i*9+6,.25*t20-(t21+t22)/6+(t23+t24)/24,valid)
-    tl.store(DWOUT+i*9+7,(-t21+t22)/6+(t23-t24)/12,valid)
-    tl.store(DWOUT+i*9+8,-(t21+t22)/6+(t23+t24)/6+t25,valid)
+    _wg_f4_store_weight(DWOUT,CORR,i*9+0,.25*t00-(t01+t02)/6+(t03+t04)/24,valid,SPATIAL_MERGE,ADD)
+    _wg_f4_store_weight(DWOUT,CORR,i*9+1,(-t01+t02)/6+(t03-t04)/12,valid,SPATIAL_MERGE,ADD)
+    _wg_f4_store_weight(DWOUT,CORR,i*9+2,-(t01+t02)/6+(t03+t04)/6+t05,valid,SPATIAL_MERGE,ADD)
+    _wg_f4_store_weight(DWOUT,CORR,i*9+3,.25*t10-(t11+t12)/6+(t13+t14)/24,valid,SPATIAL_MERGE,ADD)
+    _wg_f4_store_weight(DWOUT,CORR,i*9+4,(-t11+t12)/6+(t13-t14)/12,valid,SPATIAL_MERGE,ADD)
+    _wg_f4_store_weight(DWOUT,CORR,i*9+5,-(t11+t12)/6+(t13+t14)/6+t15,valid,SPATIAL_MERGE,ADD)
+    _wg_f4_store_weight(DWOUT,CORR,i*9+6,.25*t20-(t21+t22)/6+(t23+t24)/24,valid,SPATIAL_MERGE,ADD)
+    _wg_f4_store_weight(DWOUT,CORR,i*9+7,(-t21+t22)/6+(t23-t24)/12,valid,SPATIAL_MERGE,ADD)
+    _wg_f4_store_weight(DWOUT,CORR,i*9+8,-(t21+t22)/6+(t23+t24)/6+t25,valid,SPATIAL_MERGE,ADD)
 
 
 def winograd_plan(x, d, max_bytes=WORKSPACE_LIMIT_BYTES):
@@ -2359,10 +2100,10 @@ def launch_f4_dx_gemm(u,v,m,active_groups,c=None,o=None):
         u,v,m,c,o,nt,bm,bn,bk,num_warps=4,num_stages=2)
 
 
-def launch_f4_dx_gemm_schedule(u,v,m,active_groups,c,o,bm,bn,bk,warps):
+def launch_f4_dx_gemm_schedule(u,v,m,active_groups,c,o,bm,bn,bk,warps,*,precision="ieee"):
     nt=m.shape[-1]
     _wg_f4_dx_gemm[(triton.cdiv(c,bm)*triton.cdiv(nt,bn),active_groups,F4_COMPONENTS)](
-        u,v,m,c,o,nt,bm,bn,bk,num_warps=warps,num_stages=2)
+        u,v,m,c,o,nt,bm,bn,bk,precision,num_warps=warps,num_stages=2)
 
 
 def launch_f4_dx_gemm_bmm(u,v,m,active_groups,c=None,o=None):
@@ -2396,10 +2137,10 @@ def launch_f4_gemm_explicit(v,e,u,active_groups,c,o,add=False):
         v,e,u,c,o,nt,add,bm,bn,bk,num_warps=4,num_stages=2)
 
 
-def launch_f4_gemm_schedule(v,e,u,active_groups,c,o,add,bm,bn,bk,warps):
+def launch_f4_gemm_schedule(v,e,u,active_groups,c,o,add,bm,bn,bk,warps,*,precision="ieee"):
     nt=e.shape[-1]
     _wg_f4_gemm[(triton.cdiv(o,bm)*triton.cdiv(c,bn),active_groups,F4_COMPONENTS)](
-        v,e,u,c,o,nt,add,bm,bn,bk,num_warps=warps,num_stages=2)
+        v,e,u,c,o,nt,add,bm,bn,bk,precision,num_warps=warps,num_stages=2)
 
 
 def launch_f4_gemm_bmm(v,e,u,active_groups,c=None,o=None,add=False):
@@ -2913,14 +2654,14 @@ def _run_v14_rgb(x,weight,grad_output,stride,padding,dilation,groups,
 
 def _run_resnet_s2(x,weight,grad_output,stride,padding,dilation,groups,
                    dx_bm=32,dx_bn=64,dw_bm=64,dw_bn=32,dw_bk=16,
-                   force_split=None,*,shortcut_fill_holes=False):
+                   force_split=None):
     """Direct native-layout first backward for ResNet downsampling layers."""
     g,b,c,o,h,w,p,q,r,s=_validate_general(
         x,weight,grad_output,stride,padding,dilation,groups)
     expected_pad=1 if r==3 else 0
     if (r!=s or r not in (1,3) or _pair(stride)!=(2,2) or
             _pair(padding)!=(expected_pad,expected_pad) or
-            _pair(dilation)!=(1,1) or (shortcut_fill_holes and r!=1)):
+            _pair(dilation)!=(1,1)):
         raise ValueError("v16 ResNet family requires 3x3/s2/p1 or 1x1/s2/p0")
     with torch.cuda.device(x.device):
         x,weight,d=(t.contiguous() for t in (x,weight,grad_output))
@@ -2930,340 +2671,10 @@ def _run_resnet_s2(x,weight,grad_output,stride,padding,dilation,groups,
                 d,weight,dx,dx_bm,dx_bn,16,4 if dx_bm==32 else 8)
         else:
             launch_pointwise_s2_grad_x(
-                d,weight,dx,dx_bm,dx_bn,16,4 if dx_bm==32 else 8,
-                fill_holes=shortcut_fill_holes)
+                d,weight,dx,dx_bm,dx_bn,16,4 if dx_bm==32 else 8)
         launch_direct_grad_weight(
             x,d,dw,force_split,dw_bm,dw_bn,dw_bk)
         launch_grad_bias(d,db)
-    return dx,dw,db
-
-
-def _resnet_bmm_chunk_shape(g,b,columns,o,p,q,element_size,max_bytes,*,balanced=False):
-    spatial_bytes = p*q*element_size
-    # A one-image chunk reads dY through a view, including the case where a
-    # single image's columns fit but allocating a dY copy would not.
-    capacity = max_bytes//((columns+o)*spatial_bytes)
-    if capacity < 1:
-        if not balanced or max_bytes < columns*spatial_bytes:
-            raise ValueError("one image's packed columns exceed the workspace budget")
-        capacity = 1
-    groups = min(g,max(1,capacity//b))
-    batches = min(b,capacity//groups)
-    if balanced:
-        # Shrink a max-sized chunk when it would leave a very short tail.
-        # Keep the number of B/G chunks unchanged.
-        groups = triton.cdiv(g,triton.cdiv(g,groups))
-        batches = triton.cdiv(b,triton.cdiv(b,batches))
-        if batches == 1:
-            groups = min(g,max_bytes//(columns*spatial_bytes))
-    return groups,batches
-
-
-def _layer4_dx_schedule(g,b,o):
-    # B=1 has just 16 spatial positions. Split its channel reduction to
-    # expose parallel work without creating per-tap output columns.
-    split = (4 if g<=4 else 2) if b==1 and o>=128 else 1
-    return split,32,16 if b==1 else 32,32
-
-
-def _launch_layer4_fused_dx(weight,d,dx,max_bytes,stage_end):
-    g,b,c = dx.shape[:3]
-    o = d.shape[2]
-    split,bm,bn,bk = _layer4_dx_schedule(g,b,o)
-    # CUDA grid Y/Z have a 65535 limit. Keep both the partial buffer and
-    # its offsets bounded for callers beyond the benchmark shapes.
-    if (g*split>65535 or triton.cdiv(c,bm)>65535 or
-            (split>1 and dx.numel()*split*dx.element_size()>max_bytes)):
-        raise ValueError("fused 4x4 dX exceeds the CUDA grid or split workspace budget")
-    partial = dx.new_empty((g,split,b,c,16)) if split>1 else dx
-    if stage_end is not None:
-        stage_end("dx_workspace")
-    _layer4_fused_dx[(triton.cdiv(b*16,bn),triton.cdiv(c,bm),g*split)](
-        d,weight,dx,partial,b,c,o,split,bm,bn,bk,num_warps=4,num_stages=2)
-    if stage_end is not None:
-        stage_end("dx_fused")
-    if split>1:
-        block = 256
-        _layer4_finish_dx[(triton.cdiv(b*c*16,block),g)](
-            partial,dx,b*c*16,split,block,num_warps=4)
-        if stage_end is not None:
-            stage_end("dx_reduce")
-
-
-def _launch_resnet_bmm(x,weight,d,dx,dw,*,packed_dw,max_bytes=WORKSPACE_LIMIT_BYTES,
-                       stride=2,channel_block=None,balanced=False,stage_end=None,
-                       dx_mode="columns"):
-    """Share packed dY and reuse one column buffer across dX and dW."""
-    g,b,c,h,w = x.shape
-    o,p,q = d.shape[2:]
-    r = weight.shape[-1]
-    pad = r//2
-    stripe = c if channel_block is None else min(c,channel_block)
-    taps = r*r
-    columns = c*taps
-    spatial = p*q
-    gc,bc = _resnet_bmm_chunk_shape(g,b,stripe*taps,o,p,q,x.element_size(),max_bytes,
-                                   balanced=balanced)
-    cols_storage = x.new_empty((gc*stripe*taps*bc*spatial,))
-    dy_storage = d.new_empty((gc*o*bc*spatial,)) if bc>1 else None
-    if stage_end is not None:
-        stage_end("workspace")
-    for group_start in range(0,g,gc):
-        group_slice = slice(group_start,group_start+gc)
-        xs,ds,dxs = x[group_slice],d[group_slice],dx[group_slice]
-        active_g = xs.shape[0]
-        w_flat = weight[group_slice].view(active_g,o,columns)
-        dw_flat = dw[group_slice].view(active_g,o,columns)
-        for first in range(0,b,bc):
-            active_b = min(bc,b-first)
-            k = active_b*spatial
-            if active_b == 1:
-                dy = ds[:,first].view(active_g,o,spatial)
-            else:
-                dy = dy_storage[:active_g*o*k].view(active_g,o,k)
-                _resnet_pack_dy[(triton.cdiv(o*k,256),active_g)](
-                    ds,dy,first,b,o,spatial,k,256)
-                if stage_end is not None:
-                    stage_end("pack_dy")
-            for channel_first in range(0,c,stripe):
-                nc = min(stripe,c-channel_first)
-                count = nc*taps
-                span = slice(channel_first*taps,channel_first*taps+count)
-                storage = cols_storage[:active_g*count*k]
-                cols = storage.view(active_g,count,k)
-                if dx_mode != "fused":
-                    spatial_major = dx_mode == "spatial_major"
-                    if spatial_major:
-                        torch.bmm(dy.transpose(1,2),w_flat[...,span],
-                                  out=storage.view(active_g,k,count))
-                    else:
-                        torch.bmm(w_flat[...,span].transpose(1,2),dy,out=cols)
-                    if stage_end is not None:
-                        stage_end("dx_bmm")
-                    _resnet_fold_dx[(triton.cdiv(active_b*nc*h*w,128),active_g)](
-                        storage,dxs,first,b,c,h,w,p,q,r,pad,k,active_b,128,
-                        stride,nc,channel_first,SPATIAL_MAJOR=spatial_major)
-                    if stage_end is not None:
-                        stage_end("fold_dx")
-                if packed_dw:
-                    _resnet_pack_patches[(triton.cdiv(count*k,256),active_g)](
-                        xs,cols,first,b,c,h,w,p,q,r,pad,k,256,
-                        stride,nc,channel_first)
-                    if stage_end is not None:
-                        stage_end("pack_x")
-                    dw_block = dw_flat[...,span]
-                    if first == 0:
-                        torch.bmm(dy,cols.transpose(1,2),out=dw_block)
-                    else:
-                        torch.baddbmm(dw_block,dy,cols.transpose(1,2),out=dw_block)
-                    if stage_end is not None:
-                        stage_end("dw_bmm")
-
-
-def _launch_resnet_bmm_backward(x,weight,d,dx,dw,db,*,packed_dw=True,step=2,
-                                max_bytes=WORKSPACE_LIMIT_BYTES,channel_block=None,
-                                balanced=False,stage_end=None,dx_mode="columns"):
-    if dx_mode == "fused":
-        _launch_layer4_fused_dx(weight,d,dx,max_bytes,stage_end)
-    _launch_resnet_bmm(x,weight,d,dx,dw,packed_dw=packed_dw,max_bytes=max_bytes,
-                       stride=step,channel_block=channel_block,balanced=balanced,
-                       stage_end=stage_end,dx_mode=dx_mode)
-    if not packed_dw:
-        if step==1:
-            g,_,c,_,_ = x.shape
-            o = d.shape[2]
-            block_o,block_crs = 32,64
-            tiles = triton.cdiv(o,block_o)*triton.cdiv(c*9,block_crs)
-            _dense_4x4_dw[(tiles,g)](x,d,dw,c,o,block_o,block_crs,num_warps=4)
-        else:
-            launch_direct_grad_weight(x,d,dw,bm=64,bn=32,bk=16)
-        if stage_end is not None:
-            stage_end("dw_direct")
-    launch_grad_bias(d,db)
-    if stage_end is not None:
-        stage_end("db")
-
-
-def _run_resnet_bmm(x,weight,grad_output,stride,padding,dilation,groups,*,packed_dw=True,
-                    step=2,max_bytes=WORKSPACE_LIMIT_BYTES,channel_block=None,balanced=False,
-                    layer4=False,dx_mode="columns"):
-    g,b,_,o,h,w,_,_,r,s = _validate_general(
-        x,weight,grad_output,stride,padding,dilation,groups)
-    if (r!=s or r not in (1,3,7) or _pair(stride)!=(step,step) or
-            _pair(padding)!=(r//2,r//2) or _pair(dilation)!=(1,1) or
-            (not packed_dw and r==7)):
-        raise ValueError("packed ResNet path requires a supported stride and square odd filter with same padding")
-    if layer4:
-        if (h,w,r,step)!=(4,4,3,1):
-            raise ValueError("v30 layer4 candidates require 4x4 input and 3x3/s1/p1")
-    elif step==1 and (r!=3 or b!=1):
-        raise ValueError("packed stride-1 candidate requires B=1 and a 3x3 filter")
-    if step==1 and not packed_dw and (h,w)!=(4,4):
-        raise ValueError("direct stride-1 dW requires 4x4 activations")
-    if (torch.backends.cuda.matmul.allow_tf32 or torch.is_autocast_enabled() or
-            (torch.is_grad_enabled() and any(t.requires_grad for t in (x,weight,grad_output)))):
-        raise ValueError("packed ResNet path requires FP32 matmul, autocast off and no autograd recording")
-    with torch.cuda.device(x.device):
-        x,weight,d = (t.contiguous() for t in (x,weight,grad_output))
-        dx,dw,db = torch.empty_like(x),torch.empty_like(weight),x.new_empty((g,o))
-        _launch_resnet_bmm_backward(x,weight,d,dx,dw,db,packed_dw=packed_dw,step=step,
-                                    max_bytes=max_bytes,channel_block=channel_block,
-                                    balanced=balanced,dx_mode=dx_mode)
-    return dx,dw,db
-
-
-TINY2_WORKSPACE_BYTES = 32*2**20
-TINY2_DW_TILE = (16,16,16)
-
-
-def _launch_tiny2_backward(x,weight,d,dx,dw,db,*,valid_dw=False,
-                           max_bytes=TINY2_WORKSPACE_BYTES,stage_end=None):
-    _launch_resnet_bmm(x,weight,d,dx,dw,packed_dw=not valid_dw,stride=1,balanced=True,
-                       max_bytes=max_bytes,stage_end=stage_end)
-    if valid_dw:
-        g,b,c = x.shape[:3]
-        o = d.shape[2]
-        mo,ni,bk = TINY2_DW_TILE
-        grid = (triton.cdiv(o,mo)*triton.cdiv(c,ni),g)
-        _tiny2_valid_dw[grid](x,d,dw,b,c,o,mo,ni,bk,num_warps=4,num_stages=2)
-        if stage_end is not None:
-            stage_end("dw_valid_pairs")
-    launch_grad_bias(d,db)
-    if stage_end is not None:
-        stage_end("db")
-
-
-def _run_tiny2(x,weight,grad_output,stride,padding,dilation,groups,*,valid_dw=False):
-    g,_,_,o,h,w,_,_,r,s = _validate_general(
-        x,weight,grad_output,stride,padding,dilation,groups)
-    if ((h,w,r,s)!=(2,2,3,3) or _pair(stride)!=(1,1) or
-            _pair(padding)!=(1,1) or _pair(dilation)!=(1,1)):
-        raise ValueError("v32 TinyImageNet candidates require 2x2 inputs and 3x3/s1/p1/d1")
-    if (torch.backends.cuda.matmul.allow_tf32 or torch.is_autocast_enabled() or
-            (torch.is_grad_enabled() and any(t.requires_grad for t in (x,weight,grad_output)))):
-        raise ValueError("v32 TinyImageNet candidates require FP32 IEEE, autocast off and no autograd recording")
-    with torch.cuda.device(x.device):
-        x,weight,d = (t.contiguous() for t in (x,weight,grad_output))
-        dx,dw,db = torch.empty_like(x),torch.empty_like(weight),x.new_empty((g,o))
-        _launch_tiny2_backward(x,weight,d,dx,dw,db,valid_dw=valid_dw)
-    return dx,dw,db
-
-
-STEM7_WORKSPACE_BYTES = 64*2**20
-
-
-def _stem7_bmm_images(g,b,o,p,q,element_size,budget):
-    per_image = 147*(p*q+(o if g>1 and b>1 else 0))*element_size
-    capacity = min(65535,budget//per_image)
-    if capacity<1:
-        raise ValueError("one RGB stem image exceeds the dX columns workspace budget")
-    return triton.cdiv(g*b,triton.cdiv(g*b,capacity))
-
-
-def _launch_stem7_bmm_dx(weight,d,dx,max_bytes,stage_end):
-    g,b,_,h,w = dx.shape
-    o,p,q = d.shape[2:]
-    images = g*b
-    chunk = _stem7_bmm_images(g,b,o,p,q,d.element_size(),max_bytes)
-    dy = d.view(images,o,p*q)
-    output = dx.view(images,1,3,h,w)
-    weights = weight.view(g,o,147)
-    columns = d.new_empty((chunk,147,p*q))
-    # Consecutive image batches stay native. Only image chunks straddling a
-    # group boundary need a weight gather (36.75 KiB per image for O=64).
-    packed = None
-    if stage_end is not None:
-        stage_end("dx_workspace")
-    for first in range(0,images,chunk):
-        count = min(chunk,images-first)
-        if b==1:
-            wi = weights[first:first+count]
-        elif first//b==(first+count-1)//b:
-            gi = first//b
-            wi = weights[gi:gi+1].expand(count,-1,-1)
-        else:
-            if packed is None:
-                packed = weight.new_empty((chunk,o,147))
-            wi = packed[:count]
-            _stem7_pack_image_weights[(triton.cdiv(count*o*147,256),)](
-                weights,wi,first,count,b,o,256,num_warps=4)
-            if stage_end is not None:
-                stage_end("pack_weights")
-        torch.bmm(wi.transpose(1,2),dy[first:first+count],out=columns[:count])
-        if stage_end is not None:
-            stage_end("dx_bmm")
-        _resnet_fold_dx[(triton.cdiv(3*h*w,128),count)](
-            columns,output[first:first+count],0,1,3,h,w,p,q,7,3,p*q,1,128,
-            num_warps=4)
-        if stage_end is not None:
-            stage_end("fold_dx")
-
-
-def _stem7_dw_schedule(g,b,o,p,q,element_size,budget):
-    # The narrower N tile reduces live FP32 accumulators and shared memory.
-    bm,bn,bk = (32,32,32)
-    blocks = triton.cdiv(b*p*q,bk)
-    tiles = triton.cdiv(o,bm)*triton.cdiv(147,bn)
-    # Aim for two waves on a 64-SM A5000 and bounded reductions for large B.
-    desired = max(triton.cdiv(128,g*tiles),triton.cdiv(b*p*q,2048))
-    limit = min(blocks,65535//g,budget//(g*o*148*element_size))
-    return max(1,min(desired,limit)),bm,bn,bk
-
-
-def _launch_stem7_dw_db(x,d,dw,db,max_bytes,stage_end):
-    g,b,_,h,w = x.shape
-    o,p,q = d.shape[2:]
-    split,bm,bn,bk = _stem7_dw_schedule(g,b,o,p,q,x.element_size(),max_bytes)
-    partial = x.new_empty((g,split,o,148)) if split>1 else dw
-    grid = (triton.cdiv(o,bm)*triton.cdiv(147,bn),g*split)
-    _stem7_dw_db_split[grid](x,d,dw,db,partial,b,o,h,w,p,q,split,bm,bn,bk,
-                            num_warps=4,num_stages=2)
-    if stage_end is not None:
-        stage_end("dw_db_gemm")
-    if split>1:
-        _stem7_dw_db_finish[(triton.cdiv(o*148,64),g)](
-            partial,dw,db,o,split,64,8,num_warps=4)
-        if stage_end is not None:
-            stage_end("dw_db_reduce")
-
-
-def _launch_stem7_backward(x,weight,d,dx,dw,db,*,dx_mode="bmm",packed_dw=False,
-                           max_bytes=STEM7_WORKSPACE_BYTES,stage_end=None):
-    g,b,_,h,w = x.shape
-    o,p,q = d.shape[2:]
-    if dx_mode=="bmm":
-        _launch_stem7_bmm_dx(weight,d,dx,max_bytes,stage_end)
-    else:
-        positions = b*((h+1)//2)*((w+1)//2)
-        _stem7_dx_parity[(triton.cdiv(positions,32),g,4)](
-            d,weight,dx,b,o,h,w,p,q,32,16,num_warps=4)
-        if stage_end is not None:
-            stage_end("dx_parity")
-    if packed_dw:
-        _launch_resnet_bmm(x,weight,d,dx,dw,packed_dw=True,max_bytes=max_bytes,
-                           balanced=True,stage_end=stage_end,dx_mode="fused")
-        torch.sum(d,dim=(1,3,4),out=db)
-        if stage_end is not None:
-            stage_end("db")
-    else:
-        _launch_stem7_dw_db(x,d,dw,db,max_bytes,stage_end)
-
-
-def _run_stem7(x,weight,grad_output,stride,padding,dilation,groups,**schedule):
-    g,_,c,o,_,_,_,_,r,s = _validate_general(
-        x,weight,grad_output,stride,padding,dilation,groups)
-    if ((c,r,s)!=(3,7,7) or _pair(stride)!=(2,2) or
-            _pair(padding)!=(3,3) or _pair(dilation)!=(1,1)):
-        raise ValueError("v31 RGB stem requires C=3 and 7x7/s2/p3/d1")
-    uses_bmm = schedule.get("dx_mode","bmm")=="bmm" or schedule.get("packed_dw",False)
-    if (torch.is_autocast_enabled() or
-            (uses_bmm and torch.backends.cuda.matmul.allow_tf32) or
-            (torch.is_grad_enabled() and any(t.requires_grad for t in (x,weight,grad_output)))):
-        raise ValueError("v31 stem7 requires FP32 IEEE, autocast off and no autograd recording")
-    with torch.cuda.device(x.device):
-        x,weight,d = (t.contiguous() for t in (x,weight,grad_output))
-        dx,dw,db = torch.empty_like(x),torch.empty_like(weight),x.new_empty((g,o))
-        _launch_stem7_backward(x,weight,d,dx,dw,db,**schedule)
     return dx,dw,db
 
 
@@ -3616,12 +3027,17 @@ def conv_bwd_v5(x,weight,grad_output,stride=1,padding=1,dilation=1,groups=1):
 def _select_algorithm_metadata(g,b,c,o,h,w,p,q,r,s,stride,padding,dilation):
     """Pure metadata selector; every returned provider validates the inputs."""
     geometry=(r,s,stride,padding,dilation)
+    if geometry==(7,7,(2,2),(3,3),(1,1)):
+        return "implicit"
     if geometry==(3,3,(2,2),(1,1),(1,1)):
         return "v16_s2_mixed64"
     if geometry==(1,1,(2,2),(0,0),(1,1)):
         return "v16_pointwise_mixed64"
     if geometry!=(3,3,(1,1),(1,1),(1,1)):
-        raise ValueError("auto currently supports 3x3/s1/p1, 3x3/s2/p1 and 1x1/s2/p0")
+        raise ValueError("auto currently supports 3x3/s1/p1, 3x3/s2/p1, 1x1/s2/p0 and 7x7/s2/p3")
+    if min(h,w)<2:
+        # The Winograd runner requires at least a 2x2 feature map.
+        return "implicit"
     if c==3:
         if o==128 and h==32 and w==32 and g==1:
             if b==1:
@@ -3690,11 +3106,63 @@ def _select_auto_algorithm(x, weight, grad_output, metadata):
     return _select_algorithm_metadata(*metadata)
 
 
+def _measured_tc_algorithm(x, shape, geometry):
+    g, b, c, o, h, w, _, _, r, s = shape
+    if g not in (1, 2) or b not in (50, 500) or h != w:
+        return None
+    dense = (r, s, *geometry) == (3, 3, (1, 1), (1, 1), (1, 1))
+    if dense and c == o and h in {128: (16, 28, 32), 256: (8, 14, 16), 512: (4, 7, 8)}.get(c, ()):
+        if _cuda_device_name(x.device) != "NVIDIA RTX A5000":
+            return None
+        if c == 128:
+            return "winograd_f4_equal_channels" if b == 50 else "winograd_f4_large_batch"
+        if c == 256 and b == 500:
+            return "winograd_f4"
+        return "v11_joint_bmm"
+    stem = (c, o, r, s, *geometry) == (3, 64, 7, 7, (2, 2), (3, 3), (1, 1))
+    if (stem and b == 50 and h in (128, 224) and torch.backends.cudnn.enabled
+            and not torch.is_autocast_enabled() and _cuda_device_name(x.device) == "NVIDIA RTX A5000"):
+        return "torch_stem7"
+    return None
+
+
+def _torch_stem7_bwd(x, weight, d, geometry):
+    stride, padding, dilation = geometry
+    groups = x.shape[0]
+    o = weight.shape[1]
+    # Run each group directly in NCHW instead of packing the G*O activation.
+    def run(group):
+        return torch.ops.aten.convolution_backward.default(
+            d[group], x[group], weight[group], [o], stride, padding,
+            dilation, False, (0, 0), 1, (True, True, True))
+    if groups == 1:
+        return tuple(t.unsqueeze(0) for t in run(0))
+    dx, dw, db = torch.empty_like(x), torch.empty_like(weight), d.new_empty((groups, o))
+    for group in range(groups):
+        gx, gw, gb = run(group)
+        dx[group].copy_(gx)
+        dw[group].copy_(gw)
+        db[group].copy_(gb)
+        del gx, gw, gb
+    return dx, dw, db
+
+
 def select_algorithm(x,weight,grad_output,stride=1,padding=1,dilation=1,
-                     groups=1):
+                     groups=1, *, tensor_core=False, precision=None, large_batch_tc=None):
     """Return the provider that the default group-first call will select."""
     shape = _validate_general(x,weight,grad_output,stride,padding,dilation,groups)
-    metadata = (*shape,_pair(stride),_pair(padding),_pair(dilation))
+    geometry = _pair(stride), _pair(padding), _pair(dilation)
+    if tensor_core and precision is None and large_batch_tc is not False:
+        measured = _measured_tc_algorithm(x, shape, geometry)
+        if measured is not None:
+            return measured
+    if tensor_core or precision is not None:
+        mode = _tiled_precision(tensor_core, precision)
+        if (large_batch_tc is None or large_batch_tc) and _large_batch_f4_plan(shape, geometry, mode) is not None:
+            return "winograd_f4_large_batch"
+        algorithm, _, _ = _tiled_auto_options(x, shape, geometry, mode, None, None)
+        return _tiled_algorithm(shape, geometry, algorithm)
+    metadata = (*shape, *geometry)
     return _select_auto_algorithm(x,weight,grad_output,metadata)
 
 
@@ -3734,29 +3202,6 @@ _ALGORITHM_TABLE={
     "v17_chunk16_bk32":conv_bwd_v17_chunk16_bk32,
     "v16_s2_mixed64":conv_bwd_v16_s2_mixed64,
     "v16_pointwise_mixed64":conv_bwd_v16_pointwise_mixed64,
-    "v27_s2_bmm":_run_resnet_bmm,
-    "v27_s2_bmm_dx":functools.partial(_run_resnet_bmm,packed_dw=False),
-    "v27_shortcut_fused_zero":functools.partial(_run_resnet_s2,shortcut_fill_holes=True),
-    "v28_dense_bmm":functools.partial(_run_resnet_bmm,step=1,balanced=True),
-    "v29_dense_direct_dw":functools.partial(
-        _run_resnet_bmm,step=1,balanced=True,packed_dw=False),
-    "v30_layer4_bmm":functools.partial(
-        _run_resnet_bmm,step=1,balanced=True,max_bytes=32*2**20,layer4=True),
-    "v30_layer4_spatial_bmm":functools.partial(
-        _run_resnet_bmm,step=1,balanced=True,max_bytes=32*2**20,layer4=True,
-        dx_mode="spatial_major"),
-    "v30_layer4_fused_dx":functools.partial(
-        _run_resnet_bmm,step=1,balanced=True,max_bytes=32*2**20,layer4=True,
-        dx_mode="fused"),
-    "v31_stem7_bmm":_run_stem7,
-    "v31_stem7_direct":functools.partial(_run_stem7,dx_mode="direct"),
-    "v31_stem7_packed_dw":functools.partial(_run_stem7,packed_dw=True),
-    "v32_tiny2_bmm":_run_tiny2,
-    "v32_tiny2_valid_dw":functools.partial(_run_tiny2,valid_dw=True),
-    "v28_s2_bmm_32m":functools.partial(_run_resnet_bmm,max_bytes=32*2**20,balanced=True),
-    "v28_s2_bmm_64m":functools.partial(_run_resnet_bmm,max_bytes=64*2**20,balanced=True),
-    "v28_s2_bmm_c64":functools.partial(
-        _run_resnet_bmm,max_bytes=64*2**20,channel_block=64,balanced=True),
     "v18_joint_flat128":conv_bwd_v18_joint_flat128,
     "v19_group_bmm_dx_bk32":conv_bwd_v19_group_bmm_dx_bk32,
     "v26_rgb_bmm_dx":_conv_bwd_v26_rgb_bmm,
@@ -3771,7 +3216,1158 @@ _V21_ALGORITHMS = (
 )
 
 
-def conv_bwd(x,weight,grad_output,stride=1,padding=1,dilation=1,groups=1,*,algorithm="auto",dx_schedule=None):
+# Tensor Core providers. The same tiles also run with IEEE scalar FMAs for
+# measuring the effect of precision independently of the algorithm.
+_TILED_ALGORITHMS = frozenset((
+    "implicit", "implicit_packed", "rgb_columns", "winograd_f4", "winograd_f4_large_batch",
+    "winograd_f4_equal_channels", "s2_parity_packed", "s2_columns", "torch_stem7",
+))
+_TENSOR_CORE_REVISION = "conv_bwd_tensor_core_v12"
+
+# (input-channel/coefficients tile, reduction tile, warps, one tap per CTA)
+_SHORT_DW_SCHEDULES = {
+    "k32": (32, 32, 4, True),
+    "k64": (32, 64, 4, True),
+    "n64_k32": (64, 32, 8, True),
+    "n64_k64": (64, 64, 8, True),
+    "n64_k64_flat": (64, 64, 8, False),
+}
+
+# Keep the original BM=32. The first entry changes only coefficient order.
+_FLAT_DW_SCHEDULES = {
+    "flat_k16": (32, 16, 4, False),
+    "flat_k32": (32, 32, 4, False),
+    "flat_k64": (32, 64, 8, False),
+    "flat_n64_k32": (64, 32, 8, False),
+}
+
+# dX tile (BM, BN, BK), warps, and whether to transpose contiguous CRS tiles.
+_PACKED_DX_SCHEDULES = {
+    "wide_c": ((64, 64, 32), 4, False),
+    "narrow_n": ((32, 16, 32), 4, False),
+    "narrow_k": ((32, 64, 16), 4, False),
+    "wide_k": ((32, 64, 64), 8, False),
+    "coeff_pack": ((32, 64, 32), 4, True),
+    "wide_c_coeff_pack": ((64, 64, 32), 4, True),
+    "wide_spatial": ((64, 128, 32), 8, False),
+}
+_PARITY_DW_SCHEDULES = {
+    "parity_x_k16": "flat_k16",
+    "parity_x_k32": "flat_k32",
+}
+_NHWC_DW_SCHEDULES = {
+    # BM, BN, zero halo, disable split-K. All use BK=32.
+    "nhwc_k32": (32, 64, False, False),
+    "nhwc_m64_k32": (64, 64, False, False),
+}
+_STRIDE2_DW_TRIALS = {
+    "nhwc_m64_k32_nosplit": (64, 64, False, True),
+    "nhwc_m64_k32_pad": (64, 64, True, False),
+    "nhwc_m64_k32_pad_nosplit": (64, 64, True, True),
+    "nhwc_m32_n128_k32_pad_nosplit": (32, 128, True, True),
+    "nhwc_m64_k32_nosplit_oc_inner": (64, 64, False, True),
+    "nhwc_m64_k32_nosplit_stages3": (64, 64, False, True),
+    "nhwc_m64_k32_nosplit_round_x": (64, 64, False, True),
+    "nhwc_m64_k32_nosplit_stages3_round_x": (64, 64, False, True),
+}
+_STRIDE2_PLANE_DW_SCHEDULES = {
+    # BK and warps, both with BM=BN=64 and no split-K.
+    "tap_planes_k32": (32, 4),
+    "tap_planes_k64": (64, 8),
+}
+_IM2COL_DW_SCHEDULES = {
+    "im2col_k32": (32, 4),
+    "im2col_k64": (64, 8),
+}
+
+
+def _supports_short_dw(shape, geometry):
+    _, b, c, o, h, w, p, q, r, s = shape
+    return (
+        (b, h, w, p, q, r, s) == (1, 8, 8, 8, 8, 3, 3)
+        and c % 64 == 0 and o % 32 == 0
+        and geometry == ((1, 1), (1, 1), (1, 1))
+    )
+
+
+def _supports_flat_dw(shape, geometry, algorithm):
+    _, b, c, o, h, w, _, _, r, s = shape
+    stride, padding, dilation = geometry
+    if b <= 1 or c % 64 or o % 32 or (r, s, padding, dilation) != (3, 3, (1, 1), (1, 1)):
+        return False
+    if algorithm in ("s2_parity_packed", "s2_columns"):
+        return stride == (2, 2)
+    return algorithm == "implicit_packed" and stride == (1, 1) and (h, w) == (8, 8)
+
+
+def _supports_packed_dx_schedule(shape, geometry, algorithm):
+    o = shape[3]
+    return (algorithm in ("implicit_packed", "s2_parity_packed") and o % 64 == 0
+            and _supports_flat_dw(shape, geometry, algorithm))
+
+
+def _supports_parity_dw(shape, geometry, algorithm):
+    _, _, _, _, h, w, _, _, _, _ = shape
+    return (algorithm == "s2_parity_packed" and not (h % 2 or w % 2)
+            and _supports_flat_dw(shape, geometry, algorithm))
+
+
+@triton.jit
+def _s2_tap_slot(tap):
+    ry, rx = tap // 3, tap % 3
+    yp, xp = (ry + 1) % 2, (rx + 1) % 2
+    return 3 * yp + xp * (1 + yp) + (ry // 2) * (1 + xp) + rx // 2
+
+
+@triton.jit
+def _tiled_pack_weight(W, PACKED, C: tl.constexpr, O: tl.constexpr,
+                       TAPS: tl.constexpr, BLOCK: tl.constexpr,
+                       PARITY_ORDER: tl.constexpr = False):
+    """Pack [G,O,C,R*S] as [G,R*S,C,O] for contiguous dX K tiles."""
+    tile, group = tl.program_id(0), tl.program_id(1)
+    c_tiles: tl.constexpr = (C + BLOCK - 1) // BLOCK
+    o_tiles: tl.constexpr = (O + BLOCK - 1) // BLOCK
+    tap = tile // (c_tiles * o_tiles)
+    ci = tile % c_tiles * BLOCK + tl.arange(0, BLOCK)
+    oc = tile // c_tiles % o_tiles * BLOCK + tl.arange(0, BLOCK)
+    valid = (oc[:, None] < O) & (ci[None, :] < C)
+    values = tl.load(W + ((group * O + oc[:, None]) * C + ci[None, :]) * TAPS + tap,
+                     valid, 0.)
+    if PARITY_ORDER:
+        # Four panels use 1, 2, 2, 4 taps, in (even-even ... odd-odd) order.
+        slot = _s2_tap_slot(tap)
+        offset = ((group * C + ci[None, :]) * TAPS + slot) * O + oc[:, None]
+    else:
+        offset = ((group * TAPS + tap) * C + ci[None, :]) * O + oc[:, None]
+    tl.store(PACKED + offset, values, valid)
+
+
+@triton.jit
+def _tiled_pack_weight_coeff(W, PACKED, C: tl.constexpr, O: tl.constexpr,
+                             PARITY_ORDER: tl.constexpr, BLOCK: tl.constexpr):
+    """Transpose contiguous [O,C*9] tiles into the existing packed formats."""
+    oc = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    crs = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    group = tl.program_id(2)
+    valid = (oc[:, None] < O) & (crs[None, :] < C * 9)
+    values = tl.load(W + (group * O + oc[:, None]) * (C * 9) + crs[None, :], valid, 0.)
+    ci, tap = crs // 9, crs % 9
+    if PARITY_ORDER:
+        row = (group * C + ci) * 9 + _s2_tap_slot(tap)
+    else:
+        row = (group * 9 + tap) * C + ci
+    tl.store(PACKED + row[None, :] * O + oc[:, None], values, valid)
+
+
+@triton.jit
+def _tiled_pack_dw_input(X, PACKED, B: tl.constexpr, C: tl.constexpr,
+                          P: tl.constexpr, Q: tl.constexpr, BLOCK: tl.constexpr):
+    """Store each input once as [G,C,4,B,P,Q] for even-sized stride-2 inputs."""
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    group = tl.program_id(1)
+    elems: tl.constexpr = C * 4 * B * P * Q
+    pos, batch = i % (P * Q), i // (P * Q) % B
+    phase, ci = i // (B * P * Q) % 4, i // (4 * B * P * Q)
+    iy = 2 * (pos // Q) + phase // 2
+    ix = 2 * (pos % Q) + phase % 2
+    src = ((group * B + batch) * C + ci) * (4 * P * Q) + iy * (2 * Q) + ix
+    values = tl.load(X + src, i < elems, 0.)
+    tl.store(PACKED + group * elems + i, values, i < elems)
+
+
+@triton.jit
+def _tiled_pack_dw_nhwc(X, PACKED, B: tl.constexpr, C: tl.constexpr,
+                        H: tl.constexpr, W: tl.constexpr, BLOCK: tl.constexpr,
+                        PADDED: tl.constexpr = False, ROUND_X: tl.constexpr = False):
+    tile, ci_tile, group = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    height: tl.constexpr = H + (2 if PADDED else 0)
+    width: tl.constexpr = W + (2 if PADDED else 0)
+    HW: tl.constexpr = height * width
+    spatial_tiles: tl.constexpr = tl.cdiv(HW, BLOCK)
+    sample = group * B + tile // spatial_tiles
+    pos = tile % spatial_tiles * BLOCK + tl.arange(0, BLOCK)
+    ci = ci_tile * BLOCK + tl.arange(0, BLOCK)
+    valid = (pos[None, :] < HW) & (ci[:, None] < C)
+    if PADDED:
+        y, x = pos // width - 1, pos % width - 1
+        valid_input = valid & ((y >= 0) & (y < H) & (x >= 0) & (x < W))[None, :]
+        values = tl.load(X + (sample * C + ci[:, None]) * (H * W) + (y * W + x)[None, :],
+                         valid_input, 0.)
+    else:
+        values = tl.load(X + (sample * C + ci[:, None]) * HW + pos[None, :], valid, 0.)
+    if ROUND_X:
+        values = _round_tf32(values)
+    tl.store(PACKED + (sample * HW + pos[None, :]) * C + ci[:, None], values, valid)
+
+
+@triton.jit
+def _s2_pack_dw_columns(X, COL, B: tl.constexpr, C: tl.constexpr,
+                        H: tl.constexpr, W: tl.constexpr, P: tl.constexpr, Q: tl.constexpr,
+                        BLOCK: tl.constexpr):
+    """Materialize FP32 [G,C*9,B*P*Q] with K contiguous for the dW GEMM."""
+    g = tl.program_id(1)
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    k: tl.constexpr = B * P * Q
+    crs, sample, pos = i // k, i % k // (P * Q), i % (P * Q)
+    ci, tap = crs // 9, crs % 9
+    y, x = 2 * (pos // Q) + tap // 3 - 1, 2 * (pos % Q) + tap % 3 - 1
+    valid = i < C * 9 * k
+    values = tl.load(X + ((g * B + sample) * C + ci) * H * W + y * W + x,
+                     valid & (y >= 0) & (y < H) & (x >= 0) & (x < W), 0.)
+    tl.store(COL + g * C * 9 * k + i, values, valid)
+
+
+@triton.jit
+def _s2_pack_dw_tap_planes(X, PACKED, B: tl.constexpr, C: tl.constexpr,
+                          H: tl.constexpr, W: tl.constexpr, P: tl.constexpr, Q: tl.constexpr,
+                          ROUND_X: tl.constexpr, BLOCK: tl.constexpr):
+    """Pack the two vertical parities and three horizontal taps with contiguous spatial rows."""
+    group, plane = tl.program_id(1), tl.program_id(2)
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    hw: tl.constexpr = (P + 1) * Q
+    n: tl.constexpr = B * C * hw
+    batch, ci, pos = i // (C * hw), i // hw % C, i % hw
+    iy = 2 * (pos // Q - 1) + plane // 3
+    ix = 2 * (pos % Q) + plane % 3 - 1
+    valid = i < n
+    x = tl.load(X + ((group * B + batch) * C + ci) * (H * W) + iy * W + ix,
+                valid & (iy >= 0) & (iy < H) & (ix >= 0) & (ix < W), 0.)
+    if ROUND_X:
+        x = _round_tf32(x)
+    tl.store(PACKED + (group * 6 + plane) * n + i, x, valid)
+
+
+@triton.jit
+def _s2_pack_columns_dy(D, PACKED, B: tl.constexpr, O: tl.constexpr,
+                        HW: tl.constexpr, BLOCK: tl.constexpr):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    group = tl.program_id(1)
+    n: tl.constexpr = B * HW
+    oc, batch, pos = i // n, i % n // HW, i % HW
+    d_offset = ((group * B + batch) * O + oc) * HW + pos
+    values = tl.load(D + d_offset, i < O * n, 0.)
+    tl.store(PACKED + group * O * n + i, values, i < O * n)
+
+
+@triton.jit
+def _s2_fold_columns(Z, DX, B: tl.constexpr, C: tl.constexpr, H: tl.constexpr,
+                     W: tl.constexpr, P: tl.constexpr, Q: tl.constexpr,
+                     BLOCK: tl.constexpr, DIRECT_CENTER: tl.constexpr = False,
+                     PAIR_STORES: tl.constexpr = False):
+    """Gather the stride-2 dX parities from one [C*9,B*P*Q] product."""
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    group = tl.program_id(1)
+    pq: tl.constexpr = P * Q
+    n: tl.constexpr = B * pq
+    pos, ci, batch = i % pq, i // pq % C, i // (C * pq)
+    py, px = pos // Q, pos % Q
+    valid = batch < B
+    next_y, next_x = py + 1 < P, px + 1 < Q
+    odd_y, odd_x = 2 * py + 1 < H, 2 * px + 1 < W
+    taps: tl.constexpr = 8 if DIRECT_CENTER else 9
+    shift: tl.constexpr = 1 if DIRECT_CENTER else 0
+    z = Z + (group * C + ci) * taps * n + batch * pq + pos
+    x = DX + ((group * B + batch) * C + ci) * H * W + 2 * py * W + 2 * px
+
+    if not DIRECT_CENTER:
+        even_even = tl.load(z + 4 * n, valid, 0.)
+        if not PAIR_STORES:
+            tl.store(x, even_even, valid)
+    even_odd = (tl.load(z + 3 * n + 1, valid & odd_x & next_x, 0.)
+                + tl.load(z + (5 - shift) * n, valid & odd_x, 0.))
+    odd_even = (tl.load(z + n + Q, valid & odd_y & next_y, 0.)
+                + tl.load(z + (7 - shift) * n, valid & odd_y, 0.))
+    both_odd = valid & odd_y & odd_x
+    odd_odd = (tl.load(z + Q + 1, both_odd & next_y & next_x, 0.)
+               + tl.load(z + 2 * n + Q, both_odd & next_y, 0.)
+               + tl.load(z + (6 - shift) * n + 1, both_odd & next_x, 0.)
+               + tl.load(z + (8 - shift) * n, both_odd, 0.))
+    if PAIR_STORES:
+        # One vector store covers an even/odd pair on each output row.
+        # This schedule uses even H,W, so all such pairs are in bounds.
+        j = tl.program_id(0) * (2 * BLOCK) + tl.arange(0, 2 * BLOCK)
+        row, col = j // W % P, j % W
+        dst = DX + ((group * B + j // (2 * C * pq)) * C + j // (2 * pq) % C) * H * W
+        dst += 2 * row * W + col
+        valid_pair = j < 2 * B * C * pq
+        tl.store(dst, tl.interleave(even_even, even_odd), valid_pair)
+        tl.store(dst + W, tl.interleave(odd_even, odd_odd), valid_pair)
+    else:
+        tl.store(x + 1, even_odd, valid & odd_x)
+        tl.store(x + W, odd_even, valid & odd_y)
+        tl.store(x + W + 1, odd_odd, both_odd)
+
+
+@triton.jit
+def _s2_packed_dx(D, W, DX, B: tl.constexpr, C: tl.constexpr, O: tl.constexpr,
+                  H: tl.constexpr, WI: tl.constexpr, P: tl.constexpr, Q: tl.constexpr,
+                  YP: tl.constexpr, XP: tl.constexpr, BM: tl.constexpr,
+                  BN: tl.constexpr, BK: tl.constexpr, PRECISION: tl.constexpr):
+    """One parity of dX as [C,K] @ [K,B*phase_H*phase_W]."""
+    tile, group = tl.program_id(0), tl.program_id(1)
+    phase_h: tl.constexpr = (H + 1 - YP) // 2
+    phase_w: tl.constexpr = (WI + 1 - XP) // 2
+    spatial: tl.constexpr = phase_h * phase_w
+    n_tiles: tl.constexpr = (B * spatial + BN - 1) // BN
+    reduction: tl.constexpr = (1 + YP) * (1 + XP) * O
+    first_tap: tl.constexpr = 3 * YP + XP * (1 + YP)
+
+    ci = tile // n_tiles * BM + tl.arange(0, BM)
+    n = tile % n_tiles * BN + tl.arange(0, BN)
+    batch, pos = n // spatial, n % spatial
+    oy, ox = pos // phase_w, pos % phase_w
+    w_base = W + ((group * C + ci[:, None]) * 9 + first_tap) * O
+    kk = tl.arange(0, BK)
+    acc = tl.zeros((BM, BN), tl.float32)
+    for step in range(tl.cdiv(reduction, BK)):
+        k = step * BK + kk
+        tap, oc = k // O, k % O
+        py = oy[None, :] + YP - (tap // (1 + XP))[:, None]
+        px = ox[None, :] + XP - (tap % (1 + XP))[:, None]
+        w_tile = tl.load(w_base + k[None, :], (ci[:, None] < C) & (k[None, :] < reduction), 0.)
+        valid = ((k[:, None] < reduction) & (n[None, :] < B * spatial) &
+                 (py >= 0) & (py < P) & (px >= 0) & (px < Q))
+        d_offset = ((group * B + batch[None, :]) * O + oc[:, None]) * (P * Q)
+        d_tile = tl.load(D + d_offset + py * Q + px, valid, 0.)
+        acc = _dot_fp32(w_tile, d_tile, acc, PRECISION)
+
+    x_offset = ((group * B + batch[None, :]) * C + ci[:, None]) * (H * WI)
+    spatial_offset = (2 * oy + YP) * WI + 2 * ox + XP
+    tl.store(DX + x_offset + spatial_offset[None, :], acc,
+             (ci[:, None] < C) & (n[None, :] < B * spatial))
+
+
+@triton.jit
+def _tiled_dx_tile(D, W, DX, B: tl.constexpr, C: tl.constexpr, O: tl.constexpr,
+              H: tl.constexpr, WI: tl.constexpr, P: tl.constexpr, Q: tl.constexpr,
+              R: tl.constexpr, S: tl.constexpr, SH: tl.constexpr, SW: tl.constexpr,
+              PH: tl.constexpr, PW: tl.constexpr, DH: tl.constexpr, DW: tl.constexpr,
+              PY0: tl.constexpr, PX0: tl.constexpr, PACKED: tl.constexpr,
+              BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+              PRECISION: tl.constexpr):
+    """Implicit dX GEMM with one writer per pixel and no columns buffer."""
+    tile, group = tl.program_id(0), tl.program_id(1)
+    PARITY: tl.constexpr = PY0 >= 0
+    if PARITY:
+        half_h: tl.constexpr = (H + 1) // 2
+        half_w: tl.constexpr = (WI + 1) // 2
+        spatial: tl.constexpr = half_h * half_w
+        ry0: tl.constexpr = (PY0 + PH) % 2
+        rx0: tl.constexpr = (PX0 + PW) % 2
+        taps_y: tl.constexpr = (R + 1 - ry0) // 2
+        taps_x: tl.constexpr = (S + 1 - rx0) // 2
+        reduction: tl.constexpr = O * taps_y * taps_x
+    else:
+        spatial: tl.constexpr = H * WI
+        reduction: tl.constexpr = O * R * S
+
+    tiles_n: tl.constexpr = (B * spatial + BN - 1) // BN
+    ci = tile // tiles_n * BM + tl.arange(0, BM)
+    n = tile % tiles_n * BN + tl.arange(0, BN)
+    batch, pos = n // spatial, n % spatial
+    if PARITY:
+        iy, ix = 2 * (pos // half_w) + PY0, 2 * (pos % half_w) + PX0
+        valid_n = (n < B * spatial) & (iy < H) & (ix < WI)
+    else:
+        iy, ix = pos // WI, pos % WI
+        valid_n = n < B * spatial
+
+    kk = tl.arange(0, BK)
+    acc = tl.zeros((BM, BN), tl.float32)
+    for block in range((reduction + BK - 1) // BK):
+        k = block * BK + kk
+        tap, oc = k // O, k % O
+        if PARITY:
+            # A zero-tap phase only stores zeros. max also makes its
+            # unreachable loop body well-formed during compilation.
+            divisor: tl.constexpr = max(1, taps_x)
+            rr = (tap // divisor) * 2 + ry0
+            ss = (tap % divisor) * 2 + rx0
+        else:
+            rr, ss = tap // S, tap % S
+        tap = rr * S + ss
+        if PACKED:
+            w_offset = ((group * (R * S) + tap[None, :]) * C + ci[:, None]) * O + oc[None, :]
+        else:
+            w_offset = ((group * O + oc[None, :]) * C + ci[:, None]) * (R * S) + tap[None, :]
+        w_tile = tl.load(W + w_offset, (ci[:, None] < C) & (k[None, :] < reduction), 0.)
+
+        ny = iy[None, :] + PH - rr[:, None] * DH
+        nx = ix[None, :] + PW - ss[:, None] * DW
+        py, px = ny // SH, nx // SW
+        valid = ((k[:, None] < reduction) & valid_n[None, :] &
+                 (ny >= 0) & (py < P) & (nx >= 0) & (px < Q))
+        if not PARITY:
+            valid = valid & (ny % SH == 0) & (nx % SW == 0)
+        d_offset = ((group * B + batch[None, :]) * O + oc[:, None]) * (P * Q) + py * Q + px
+        d_tile = tl.load(D + d_offset, valid, 0.)
+        acc = _dot_fp32(w_tile, d_tile, acc, PRECISION)
+
+    x_offset = ((group * B + batch[None, :]) * C + ci[:, None]) * (H * WI)
+    tl.store(DX + x_offset + iy[None, :] * WI + ix[None, :], acc,
+             (ci[:, None] < C) & valid_n[None, :])
+
+
+@triton.jit
+def _tiled_dx(D, W, DX, B: tl.constexpr, C: tl.constexpr, O: tl.constexpr,
+              H: tl.constexpr, WI: tl.constexpr, P: tl.constexpr, Q: tl.constexpr,
+              R: tl.constexpr, S: tl.constexpr, SH: tl.constexpr, SW: tl.constexpr,
+              PH: tl.constexpr, PW: tl.constexpr, DH: tl.constexpr, DW: tl.constexpr,
+              PARITY: tl.constexpr, PACKED: tl.constexpr,
+              BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+              PRECISION: tl.constexpr):
+    if PARITY:
+        # Four compile-time tap sets in one launch. Each CTA takes one
+        # uniform branch, keeping its reduction and tap divisions constant.
+        for phase in tl.static_range(4):
+            if tl.program_id(2) == phase:
+                _tiled_dx_tile(D, W, DX, B, C, O, H, WI, P, Q, R, S, SH, SW,
+                               PH, PW, DH, DW, phase // 2, phase % 2, PACKED,
+                               BM, BN, BK, PRECISION)
+    else:
+        _tiled_dx_tile(D, W, DX, B, C, O, H, WI, P, Q, R, S, SH, SW,
+                       PH, PW, DH, DW, -1, -1, PACKED, BM, BN, BK, PRECISION)
+
+
+@triton.jit
+def _tiled_dw_db(X, D, DWEIGHT, DBIAS, PARTIAL,
+                 B: tl.constexpr, C: tl.constexpr, O: tl.constexpr,
+                 H: tl.constexpr, WI: tl.constexpr, P: tl.constexpr, Q: tl.constexpr,
+                 R: tl.constexpr, S: tl.constexpr, SH: tl.constexpr, SW: tl.constexpr,
+                 PH: tl.constexpr, PW: tl.constexpr, DH: tl.constexpr, DW: tl.constexpr,
+                 TAP_MAJOR: tl.constexpr, SPLIT: tl.constexpr,
+                 BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+                 PRECISION: tl.constexpr, PARITY_X: tl.constexpr = False,
+                 NHWC_X: tl.constexpr = False, IM2COL_X: tl.constexpr = False,
+                 NHWC_PADDED: tl.constexpr = False, TAP_PLANES: tl.constexpr = False,
+                 OC_INNER: tl.constexpr = False, X_ROUNDED: tl.constexpr = False):
+    """dW GEMM over B*P*Q, with FP32 dB on the first coefficient tile."""
+    tile, group, part = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    taps: tl.constexpr = R * S
+    coeffs: tl.constexpr = C * taps
+    if TAP_MAJOR:
+        channel_tiles: tl.constexpr = (C + BN - 1) // BN
+        weight_tiles: tl.constexpr = channel_tiles * taps
+    else:
+        weight_tiles: tl.constexpr = (coeffs + BN - 1) // BN
+    if OC_INNER:
+        oc_tiles: tl.constexpr = (O + BM - 1) // BM
+        nt, ot = tile // oc_tiles, tile % oc_tiles
+    else:
+        nt, ot = tile % weight_tiles, tile // weight_tiles
+    if TAP_MAJOR:
+        tap = nt // channel_tiles
+        ci = nt % channel_tiles * BN + tl.arange(0, BN)
+        crs = ci * taps + tap
+    else:
+        crs = nt * BN + tl.arange(0, BN)
+        ci, tap = crs // taps, crs % taps
+    oc = ot * BM + tl.arange(0, BM)
+    rr, ss = tap // S, tap % S
+    total: tl.constexpr = B * P * Q
+    blocks: tl.constexpr = (total + BK - 1) // BK
+    if SPLIT > 1:
+        # Whole BK tiles, balanced to within one block. No empty split.
+        # Cast the product, since an index may overflow int32 before division.
+        first = (part.to(tl.int64) * blocks // SPLIT).to(tl.int32)
+        last = ((part.to(tl.int64) + 1) * blocks // SPLIT).to(tl.int32)
+    else:
+        first, last = 0, blocks
+    kk = tl.arange(0, BK)
+    acc = tl.zeros((BM, BN), tl.float32)
+    bias = tl.zeros((BM,), tl.float32)
+    # Split-K is capped by workspace and launch bounds. On TC, limit the
+    # length of an individual MMA accumulation even when a split is very long.
+    STABLE: tl.constexpr = ((blocks + SPLIT - 1) // SPLIT) * BK > 8192 if PRECISION != "ieee" else False
+    INNER: tl.constexpr = 1024 // BK if STABLE else 1
+    if STABLE:
+        correction = tl.zeros((BM, BN), tl.float32)
+    partial = tl.zeros((BM, BN), tl.float32)
+    # Keep the bias reduction in a single loop. Triton 3.1 can abort in its
+    # thread-locality pass for the nested form with aligned RGB inputs.
+    for block in range(first, last):
+        k = block * BK + kk
+        batch, pos = k // (P * Q), k % (P * Q)
+        py, px = pos // Q, pos % Q
+        valid_k = k < total
+        d_offset = ((group * B + batch[None, :]) * O + oc[:, None]) * (P * Q) + pos[None, :]
+        d_tile = tl.load(D + d_offset, (oc[:, None] < O) & valid_k[None, :], 0.)
+
+        # A tap-major tile shares rr/ss across C. A flat tile covers
+        # consecutive C*R*S coefficients, yielding contiguous dW stores.
+        if TAP_PLANES:
+            # Horizontal shifts are already packed. A vertical shift changes
+            # only the starting row in the selected parity plane.
+            plane = ((rr + 1) % 2) * 3 + ss
+            offset = pos + (rr != 0).to(tl.int32) * Q
+            x_offset = (((group * 6 + plane) * B + batch[:, None]) * C + ci[None, :]) * ((P + 1) * Q)
+            x_offset += offset[:, None]
+            x_valid = True
+        elif IM2COL_X:
+            x_offset = (group * coeffs + crs[None, :]) * total + k[:, None]
+            x_valid = True
+        elif PARITY_X:
+            # For a 3x3 filter with padding 1, tap 0 reads the preceding
+            # pixel in the odd plane, while taps 1 and 2 read this pixel.
+            iy = py[:, None] - (rr[None, :] == 0).to(tl.int32)
+            ix = px[:, None] - (ss[None, :] == 0).to(tl.int32)
+            phase = 2 * ((rr + 1) % 2) + (ss + 1) % 2
+            x_offset = (((group * C + ci[None, :]) * 4 + phase[None, :]) * B
+                        + batch[:, None]) * (P * Q)
+            x_valid = (iy >= 0) & (ix >= 0)
+            x_offset += iy * Q + ix
+        else:
+            if TAP_MAJOR:
+                iy = (py * SH + rr * DH - PH)[:, None]
+                ix = (px * SW + ss * DW - PW)[:, None]
+            else:
+                iy = py[:, None] * SH + rr[None, :] * DH - PH
+                ix = px[:, None] * SW + ss[None, :] * DW - PW
+            sample = group * B + batch[:, None]
+            if NHWC_PADDED:
+                # The packed one-pixel halo supplies zeros for every tap
+                # outside the original 3x3/s2/p1 input.
+                x_offset = ((sample * (H + 2) + iy + 1) * (WI + 2) + ix + 1) * C + ci[None, :]
+                x_valid = True
+            else:
+                if NHWC_X:
+                    x_offset = ((sample * H + iy) * WI + ix) * C + ci[None, :]
+                else:
+                    x_offset = (sample * C + ci[None, :]) * (H * WI) + iy * WI + ix
+                x_valid = (iy >= 0) & (iy < H) & (ix >= 0) & (ix < WI)
+        x_tile = tl.load(
+            X + x_offset, valid_k[:, None] & (ci[None, :] < C) & x_valid,
+            0.,
+        )
+        partial = _dot_fp32(d_tile, x_tile, partial, PRECISION, TAP_PLANES or X_ROUNDED)
+        if nt == 0:
+            bias += tl.sum(d_tile, 1)
+        if STABLE:
+            # Close each 1024-term segment, including the last partial segment.
+            segment_end = ((block - first + 1) & (INNER - 1)) == 0
+            if segment_end | (block + 1 == last):
+                delta = partial - correction
+                updated = acc + delta
+                correction = (updated - acc) - delta
+                acc = updated
+                partial = tl.zeros((BM, BN), tl.float32)
+    if not STABLE:
+        acc = partial
+
+    valid_w = (oc[:, None] < O) & (ci[None, :] < C)
+    if SPLIT > 1:
+        ptr = PARTIAL + (group * SPLIT + part) * (O * coeffs + O)
+        tl.store(ptr + oc[:, None] * coeffs + crs[None, :], acc, valid_w)
+        if nt == 0:
+            tl.store(ptr + O * coeffs + oc, bias, oc < O)
+    else:
+        tl.store(DWEIGHT + (group * O + oc[:, None]) * coeffs + crs[None, :], acc, valid_w)
+        if nt == 0:
+            tl.store(DBIAS + group * O + oc, bias, oc < O)
+
+
+@triton.jit
+def _tiled_dw_db_reduce(PARTIAL, DWEIGHT, DBIAS,
+                        WEIGHT_COUNT: tl.constexpr, O: tl.constexpr,
+                        SPLIT: tl.constexpr, WIDTH: tl.constexpr, PARTS: tl.constexpr):
+    group = tl.program_id(1)
+    i = tl.program_id(0) * WIDTH + tl.arange(0, WIDTH)
+    stride: tl.constexpr = WEIGHT_COUNT + O
+    lanes = tl.arange(0, PARTS)
+    sums = tl.full((PARTS, WIDTH), 0., tl.float32)
+    for block in range(tl.cdiv(SPLIT, PARTS)):
+        part = block * PARTS + lanes
+        offset = (group * SPLIT + part[:, None]) * stride + i[None, :]
+        sums += tl.load(PARTIAL + offset, (part[:, None] < SPLIT) & (i[None, :] < stride), 0.)
+    result = tl.sum(sums, 0)
+    tl.store(DWEIGHT + group * WEIGHT_COUNT + i, result, i < WEIGHT_COUNT)
+    tl.store(DBIAS + group * O + i - WEIGHT_COUNT, result, (i >= WEIGHT_COUNT) & (i < stride))
+
+
+def _tiled_precision(tensor_core, precision):
+    if not isinstance(tensor_core, bool):
+        raise TypeError("tensor_core must be a bool")
+    if precision is None:
+        return "tf32x3" if tensor_core else "ieee"
+    allowed = ("tf32", "tf32x3") if tensor_core else ("ieee",)
+    if precision not in allowed:
+        raise ValueError(f"tensor_core={tensor_core} requires precision in {allowed}")
+    return precision
+
+
+def _tiled_algorithm(shape, geometry, algorithm):
+    _, _, c, o, h, w, _, _, r, s = shape
+    f4 = (r, s, *geometry) == (3, 3, (1, 1), (1, 1), (1, 1)) and min(h, w) >= 2
+    rgb_columns = f4 and c == 3 and c * 9 * h * w * 4 <= WORKSPACE_LIMIT_BYTES
+    if algorithm in ("auto", "custom_auto"):
+        # For RGB the 27-column GEMM uses a full Tensor Core tile and its
+        # temporary is smaller than dY for the 64/128-channel model stems.
+        return "rgb_columns" if rgb_columns and o >= 27 else "implicit"
+    if algorithm not in _TILED_ALGORITHMS:
+        raise ValueError(f"The tiled precision path accepts auto or {sorted(_TILED_ALGORITHMS)}")
+    if algorithm == "rgb_columns" and not rgb_columns:
+        raise ValueError("rgb_columns requires RGB 3x3/s1/p1/d1 with a batch fitting the workspace")
+    if algorithm == "winograd_f4" and not f4:
+        raise ValueError("winograd_f4 requires 3x3/s1/p1/d1 with H,W >= 2")
+    if algorithm in ("s2_parity_packed", "s2_columns") and (r, s, *geometry) != (3, 3, (2, 2), (1, 1), (1, 1)):
+        raise ValueError(f"{algorithm} requires 3x3/s2/p1/d1")
+    return algorithm
+
+
+def _a5000_tiled_options(shape, geometry, precision):
+    """Return the measured plan for one of the ten A5000 regression points."""
+    g, b, c, o, h, w, _, _, r, s = shape
+    if (b != 10 or g not in (16, 32) or h != w or (r, s) != (3, 3)
+            or geometry[1:] != ((1, 1), (1, 1))):
+        return None
+
+    stride = geometry[0]
+    flat = "flat_k32" if g == 16 else "flat_k16"
+    if stride == (1, 1) and (c, o, h) == (128, 128, 8):
+        if precision == "tf32":
+            return "implicit_packed", "wide_c_coeff_pack", "flat_k16"
+        return "winograd_f4", None, None
+    if stride != (2, 2):
+        return None
+    if precision == "tf32":
+        if (c, o, h) == (128, 256, 32):
+            return ("s2_columns", "columns_n64_pair_stores",
+                    "nhwc_m64_k32_nosplit_stages3_round_x")
+        if (c, o, h) == (256, 512, 16):
+            dw = "im2col_k32" if g == 16 else "flat_k16"
+            return "s2_columns", "columns_n64", dw
+    if (c, o, h) in ((128, 256, 16), (128, 256, 32)):
+        if h == 32 or precision != "tf32":
+            flat = "nhwc_m64_k32"
+        return "s2_parity_packed", "wide_c", flat
+    if (c, o, h) in ((256, 512, 8), (256, 512, 16)):
+        pack = None
+        if precision != "tf32":
+            pack = "columns_pack_dy"
+            if h == 16:
+                flat = "nhwc_m64_k32"
+        return "s2_columns", pack, flat
+    return None
+
+
+def _tiled_auto_options(x, shape, geometry, precision, dx_schedule, dw_schedule):
+    if dx_schedule is None and dw_schedule is None:
+        choice = _a5000_tiled_options(shape, geometry, precision)
+        if choice and "RTX A5000" in _cuda_device_name(x.device):
+            return choice
+    return "auto", dx_schedule, dw_schedule
+
+
+@functools.lru_cache(maxsize=32)
+def _tiled_device(device):
+    props = torch.cuda.get_device_properties(device)
+    return props.major, props.multi_processor_count
+
+
+def _tiled_plan(x, weight, d, shape, geometry, algorithm, *, dx_schedule=None, dw_schedule=None):
+    g, b, c, o, h, w, p, q, r, s = shape
+    plan = dict(algorithm=algorithm, geometry=geometry, shape=shape)
+    columns_pack_dy = False
+    columns_direct_center = False
+    columns_pair_stores = dx_schedule == "columns_n64_pair_stores"
+    if algorithm == "s2_columns":
+        if dx_schedule not in (None, "columns_pack_dy", "columns_n64", "columns_n64_center",
+                               "columns_n128", "columns_n64_pair_stores"):
+            raise ValueError("Unknown s2_columns dX schedule")
+        if columns_pair_stores and (h != 2 * p or w != 2 * q):
+            raise ValueError("columns_n64_pair_stores requires even H and W")
+        columns_pack_dy = dx_schedule == "columns_pack_dy"
+        columns_direct_center = dx_schedule == "columns_n64_center"
+    elif dx_schedule is not None:
+        if dx_schedule not in _PACKED_DX_SCHEDULES or not _supports_packed_dx_schedule(shape, geometry, algorithm):
+            raise ValueError(
+                f"dX schedules {tuple(_PACKED_DX_SCHEDULES)} require packed 3x3/p1/d1, "
+                "B>1 and C,O divisible by 64, with 8x8/s1 or valid stride-2 geometry"
+            )
+    parity_x = dw_schedule in _PARITY_DW_SCHEDULES
+    if parity_x:
+        if not _supports_parity_dw(shape, geometry, algorithm):
+            raise ValueError("Parity dW input packing requires even H,W and an aligned s2_parity_packed shape")
+        dw_schedule = _PARITY_DW_SCHEDULES[dw_schedule]
+    nhwc = _NHWC_DW_SCHEDULES.get(dw_schedule) or _STRIDE2_DW_TRIALS.get(dw_schedule)
+    _, _, nhwc_padded, no_split = nhwc or (0, 0, False, False)
+    im2col = _IM2COL_DW_SCHEDULES.get(dw_schedule)
+    tap_planes = _STRIDE2_PLANE_DW_SCHEDULES.get(dw_schedule)
+    oc_inner = tap_planes is not None or dw_schedule == "nhwc_m64_k32_nosplit_oc_inner"
+    nhwc_round_x = dw_schedule in ("nhwc_m64_k32_nosplit_round_x",
+                                   "nhwc_m64_k32_nosplit_stages3_round_x")
+    nhwc_stages = 3 if dw_schedule in ("nhwc_m64_k32_nosplit_stages3",
+                                       "nhwc_m64_k32_nosplit_stages3_round_x") else 2
+    if nhwc is not None or im2col is not None or tap_planes is not None:
+        if algorithm not in ("s2_parity_packed", "s2_columns") or not _supports_flat_dw(shape, geometry, algorithm):
+            raise ValueError("Packed dW requires aligned 3x3/s2/p1/d1 with B>1")
+        dw_schedule = None
+    if dw_schedule is not None:
+        if dw_schedule in _SHORT_DW_SCHEDULES:
+            if algorithm != "implicit_packed" or not _supports_short_dw(shape, geometry):
+                raise ValueError(
+                    "Short dW schedules require implicit_packed, B=1, H=W=8, "
+                    "3x3/s1/p1/d1 and channels divisible by 64 (C) and 32 (O)"
+                )
+            schedule = _SHORT_DW_SCHEDULES[dw_schedule]
+        elif dw_schedule in _FLAT_DW_SCHEDULES:
+            if not _supports_flat_dw(shape, geometry, algorithm):
+                raise ValueError(
+                    "Flat dW schedules require B>1, 3x3/p1/d1 and channels divisible by "
+                    "64 (C) and 32 (O), with implicit_packed on 8x8/s1 or s2_parity_packed on s2"
+                )
+            schedule = _FLAT_DW_SCHEDULES[dw_schedule]
+        else:
+            raise ValueError(f"Unknown dW schedule: {dw_schedule!r}")
+    if algorithm == "winograd_f4":
+        f4 = balanced_f4_plan(x, d, WORKSPACE_LIMIT_BYTES)
+        # An aligned tile stride coalesces the transformed GEMM operands.
+        # Padding the final few tiles is worthwhile only when the allocation
+        # still fits the existing budget. The pack kernels zero those tiles.
+        aligned = triton.cdiv(f4["tiles"], 16) * 16
+        extra = f4["groups"] * F4_COMPONENTS * (o + max(c, o) + c) * 4 * (aligned - f4["tiles"])
+        if f4["tiles"] >= 16 and f4["bytes"] + extra <= WORKSPACE_LIMIT_BYTES:
+            f4 = dict(f4, tiles=aligned, bytes=f4["bytes"] + extra)
+        plan.update(f4=f4, workspace_bytes=f4["bytes"])
+        return plan
+
+    stride, _, dilation = geometry
+    parity = stride == (2, 2) and dilation == (1, 1)
+    spatial_tiles = b * (triton.cdiv(h, 2) * triton.cdiv(w, 2) if parity else h * w)
+    if parity:
+        # The four specialized branches share one register budget. A 32-wide
+        # N tile and single-stage loads keep that budget manageable on SM80/86.
+        dx_tile = (16 if c <= 16 else 32, 32, 16)
+        dx_stages = 1
+    else:
+        dx_tile = (16 if c <= 16 else 32, 32 if spatial_tiles <= 32 else 64,
+                   16 if o < 32 else 32)
+        dx_stages = 1 if c <= 16 and algorithm == "implicit_packed" else 2
+    dx_shape = None
+    if algorithm == "rgb_columns":
+        gc, bc, _ = _grad_x_batch_chunk_shape(g, b, c, h, w, WORKSPACE_LIMIT_BYTES)
+        dx_shape = (gc, c * 9, bc * h * w)
+        dx_tile = (32, dx_tile[1], dx_tile[2])
+    elif algorithm == "implicit_packed":
+        if weight.numel() * 4 > WORKSPACE_LIMIT_BYTES:
+            raise ValueError("Packed dX weights exceed the 128 MiB workspace limit")
+        dx_shape = (g, r * s, c, o)
+    elif algorithm == "s2_parity_packed":
+        capacity = WORKSPACE_LIMIT_BYTES // (9 * c * o * 4)
+        if capacity == 0:
+            raise ValueError("One group of packed dX weights exceeds the workspace limit")
+        chunks = triton.cdiv(g, capacity)
+        dx_shape = (triton.cdiv(g, chunks), c, 9 * o)
+        dx_tile = (32, 64, 32)
+        dx_stages = 2
+    elif algorithm == "s2_columns":
+        rows = c * (8 if columns_direct_center else 9) + (o if columns_pack_dy else 0)
+        capacity = WORKSPACE_LIMIT_BYTES // (rows * b * p * q * 4)
+        if capacity == 0:
+            raise ValueError("One group of stride-2 dX columns exceeds 128 MiB")
+        dx_shape = (triton.cdiv(g, triton.cdiv(g, capacity)), rows, b * p * q)
+        columns_n = {None: 32, "columns_pack_dy": 32, "columns_n64": 64,
+                     "columns_n64_center": 64, "columns_n128": 128,
+                     "columns_n64_pair_stores": 64}
+        dx_tile = (64, columns_n[dx_schedule], 32)
+        dx_stages = 2
+    dx_warps, coeff_pack = 4, False
+    if dx_schedule == "columns_n128":
+        dx_warps = 8
+    if dx_schedule is not None and algorithm != "s2_columns":
+        dx_tile, dx_warps, coeff_pack = _PACKED_DX_SCHEDULES[dx_schedule]
+
+    tap_major = c >= 32 and r * s > 1
+    bm = 16 if o <= 16 else 32
+    bn = 16 if c * r * s <= 16 else 32
+    long_aligned = b * p * q >= 2048 and q % 16 == 0 and stride == (1, 1) and dilation == (1, 1)
+    bk, dw_stages = (32, 2) if long_aligned else (16, 1)
+    dw_warps = 4
+    if dw_schedule is not None:
+        bn, bk, dw_warps, tap_major = schedule
+    if nhwc is not None:
+        bm, bn, _, _ = nhwc
+        bk, dw_stages = 32, nhwc_stages
+    if im2col is not None:
+        bk, dw_warps = im2col
+        bm, bn, dw_stages, tap_major = 64, 64, 2, False
+    if tap_planes is not None:
+        bk, dw_warps = tap_planes
+        bm, bn, dw_stages, no_split = 64, 64, 2, True
+    weight_tiles = r * s * triton.cdiv(c, bn) if tap_major else triton.cdiv(c * r * s, bn)
+    blocks = triton.cdiv(b * p * q, bk)
+    _, sms = _tiled_device(x.device)
+    occupancy_parts = triton.cdiv(2 * sms, g * triton.cdiv(o, bm) * weight_tiles)
+    length_parts = triton.cdiv(b * p * q, 2048)
+    part_size = o * (c * r * s + 1)
+    budget_parts = max(1, WORKSPACE_LIMIT_BYTES // (g * part_size * 4))
+    split = 1 if no_split else min(
+        128, max(1, blocks // (128 // bk)), budget_parts, max(occupancy_parts, length_parts))
+    dw_chunk = g
+    packed_x_shape = None
+    packed_x_layout = None
+    dw_bytes_per_group = split * part_size * 4 if split > 1 else 0
+    if parity_x or nhwc is not None or im2col is not None or tap_planes is not None:
+        if tap_planes is not None:
+            packed_x_dims, packed_x_layout = (6, b, c, p + 1, q), "tap_planes"
+        elif im2col is not None:
+            packed_x_dims, packed_x_layout = (c * 9, b * p * q), "im2col"
+        elif parity_x:
+            packed_x_dims, packed_x_layout = (c, 4, b, p, q), "parity"
+        elif nhwc_padded:
+            packed_x_dims, packed_x_layout = (b, h + 2, w + 2, c), "nhwc_padded"
+        else:
+            packed_x_dims = (b, h, w, c)
+            packed_x_layout = "nhwc_round_x" if nhwc_round_x else "nhwc"
+        dw_bytes_per_group += math.prod(packed_x_dims) * 4
+        capacity = WORKSPACE_LIMIT_BYTES // dw_bytes_per_group
+        if capacity == 0 and split > 1:
+            split = 1
+            dw_bytes_per_group = math.prod(packed_x_dims) * 4
+            capacity = WORKSPACE_LIMIT_BYTES // dw_bytes_per_group
+        if capacity == 0:
+            raise ValueError("One group of packed dW input plus split-K partials exceeds 128 MiB")
+        dw_chunk = triton.cdiv(g, triton.cdiv(g, capacity))
+        packed_x_shape = (dw_chunk, *packed_x_dims)
+    dw_shape = (dw_chunk, split, part_size) if split > 1 else None
+    plan.update(dx_tile=dx_tile, dx_stages=dx_stages, dx_warps=dx_warps, dw_tile=(bm, bn, bk),
+                dw_stages=dw_stages, dw_warps=dw_warps, parity=parity,
+                coeff_pack=coeff_pack, columns_pack_dy=columns_pack_dy,
+                columns_direct_center=columns_direct_center, columns_pair_stores=columns_pair_stores,
+                packed_x_workspace=packed_x_shape, packed_x_layout=packed_x_layout,
+                tap_major=tap_major, weight_tiles=weight_tiles, split_k=split, dw_oc_inner=oc_inner,
+                dx_workspace=dx_shape, dw_workspace=dw_shape,
+                workspace_bytes=max(4 * math.prod(dx_shape) if dx_shape else 0,
+                                    dw_chunk * dw_bytes_per_group))
+    return plan
+
+
+def _launch_tiled_dx(d, weight, dx, workspace, plan, precision, *, pack_weight=True):
+    algorithm = plan["algorithm"]
+    bm, bn, bk = plan["dx_tile"]
+    if algorithm == "rgb_columns":
+        launch_grad_x_batch_chunked(d, weight, dx, workspace, bm, bn, bk, precision=precision)
+        return
+    if algorithm == "s2_parity_packed":
+        _launch_s2_packed_dx(d, weight, dx, workspace, plan, precision, pack_weight)
+        return
+    if algorithm == "s2_columns":
+        _launch_s2_columns_dx(d, weight, dx, workspace, plan, precision)
+        return
+    g, b, c, o, h, w, p, q, r, s = plan["shape"]
+    parity = plan["parity"]
+    packed = algorithm == "implicit_packed"
+    if packed and pack_weight:
+        _launch_tiled_weight_pack(weight, workspace, coeff_pack=plan["coeff_pack"])
+    spatial = triton.cdiv(h, 2) * triton.cdiv(w, 2) if parity else h * w
+    grid = (triton.cdiv(c, bm) * triton.cdiv(b * spatial, bn), g, 4 if parity else 1)
+    stride, pad, dilation = plan["geometry"]
+    _tiled_dx[grid](d, workspace if packed else weight, dx, b, c, o, h, w, p, q,
+                    r, s, *stride, *pad, *dilation, parity, packed, bm, bn, bk,
+                    precision, num_warps=plan["dx_warps"], num_stages=plan["dx_stages"])
+
+
+def _launch_tiled_weight_pack(weight, workspace, *, parity_order=False, coeff_pack=False):
+    g, o, c, r, s = weight.shape
+    if coeff_pack:
+        grid = (triton.cdiv(o, 32), triton.cdiv(c * 9, 32), g)
+        _tiled_pack_weight_coeff[grid](weight, workspace, c, o, parity_order, 32, num_warps=4)
+        return
+    grid = (triton.cdiv(c, 32) * triton.cdiv(o, 32) * r * s, g)
+    _tiled_pack_weight[grid](weight, workspace, c, o, r * s, 32, parity_order, num_warps=4)
+
+
+def _launch_s2_packed_dx(d, weight, dx, workspace, plan, precision, pack_weight):
+    g, b, c, o, h, w, p, q, _, _ = plan["shape"]
+    bm, bn, bk = plan["dx_tile"]
+    chunk = workspace.shape[0]
+    if not pack_weight and chunk < g:
+        raise ValueError("Prepacked dX requires a workspace containing every group")
+    for first in range(0, g, chunk):
+        end = min(first + chunk, g)
+        if pack_weight:
+            _launch_tiled_weight_pack(weight[first:end], workspace, parity_order=True,
+                                      coeff_pack=plan["coeff_pack"])
+        d_chunk, dx_chunk = d[first:end], dx[first:end]
+        for yp in range(min(2, h)):
+            for xp in range(min(2, w)):
+                phase_h, phase_w = (h + 1 - yp) // 2, (w + 1 - xp) // 2
+                n_tiles = triton.cdiv(b * phase_h * phase_w, bn)
+                grid = (triton.cdiv(c, bm) * n_tiles, end - first)
+                _s2_packed_dx[grid](d_chunk, workspace, dx_chunk, b, c, o, h, w, p, q,
+                                    yp, xp, bm, bn, bk, precision, num_warps=plan["dx_warps"],
+                                    num_stages=plan["dx_stages"])
+
+
+def _launch_s2_columns_dx(d, weight, dx, workspace, plan, precision):
+    g, b, c, o, h, w, p, q, _, _ = plan["shape"]
+    bm, bn, bk = plan["dx_tile"]
+    chunk = workspace.shape[0]
+    n = b * p * q
+    pack_dy = plan["columns_pack_dy"]
+    center = plan["columns_direct_center"]
+    scratch = workspace.view(-1)
+    z = scratch[:chunk * c * (8 if center else 9) * n]
+    packed_d = scratch[z.numel():]
+    gemm_tiles = triton.cdiv(c * 9, bm) * triton.cdiv(n, bn)
+    fold_tiles = triton.cdiv(c * n, 128)
+    for first in range(0, g, chunk):
+        last = min(first + chunk, g)
+        active = last - first
+        d_chunk = d[first:last]
+        if pack_dy:
+            _s2_pack_columns_dy[(triton.cdiv(o * n, 256), active)](
+                d_chunk, packed_d, b, o, p * q, 256, num_warps=4)
+            d_chunk = packed_d
+        _gx_gemm_batch_chunk[(gemm_tiles, active)](
+            d_chunk, weight[first:last], z, b, 0, b, b, c, o, p * q,
+            bm, bn, bk, precision, pack_dy, dx[first:last] if center else None,
+            h if center else 0, w if center else 0, q if center else 0,
+            num_warps=plan["dx_warps"], num_stages=plan["dx_stages"])
+        _s2_fold_columns[(fold_tiles, active)](
+            z, dx[first:last], b, c, h, w, p, q, 128, center,
+            plan["columns_pair_stores"], num_warps=4)
+
+
+def _launch_tiled_dw(x, d, dw, db, workspace, plan, precision, *, packed_x=None):
+    _, b, c, o, h, w, p, q, r, s = plan["shape"]
+    g = dw.shape[0]
+    bm, bn, bk = plan["dw_tile"]
+    stride, pad, dilation = plan["geometry"]
+    split = plan["split_k"]
+    grid = (triton.cdiv(o, bm) * plan["weight_tiles"], g, split)
+    layout = plan["packed_x_layout"] if packed_x is not None else None
+    _tiled_dw_db[grid](x if packed_x is None else packed_x, d, dw, db,
+                       dw if workspace is None else workspace,
+                       b, c, o, h, w, p, q, r, s, *stride, *pad, *dilation,
+                       plan["tap_major"], split, bm, bn, bk, precision, layout == "parity",
+                       layout in ("nhwc", "nhwc_round_x"), layout == "im2col", layout == "nhwc_padded",
+                       layout == "tap_planes", plan["dw_oc_inner"],
+                       layout == "nhwc_round_x" and precision == "tf32",
+                       num_warps=plan["dw_warps"], num_stages=plan["dw_stages"])
+
+
+def _launch_tiled_dw_reduce(dw, db, workspace, plan):
+    _, _, c, o, _, _, _, _, r, s = plan["shape"]
+    g = dw.shape[0]
+    n = o * c * r * s
+    split = plan["split_k"]
+    _tiled_dw_db_reduce[(triton.cdiv(n + o, 128), g)](
+        workspace, dw, db, n, o, split, 128, min(32, triton.next_power_of_2(split)),
+        num_warps=4)
+
+
+def _launch_tiled_dw_input_pack(x, packed_x, plan, precision="ieee"):
+    _, b, c, _, h, w, p, q, _, _ = plan["shape"]
+    layout = plan["packed_x_layout"]
+    if layout == "tap_planes":
+        grid = (triton.cdiv(b * c * (p + 1) * q, 256), x.shape[0], 6)
+        _s2_pack_dw_tap_planes[grid](
+            x, packed_x, b, c, h, w, p, q, precision == "tf32", 256, num_warps=4)
+        return
+    if layout == "im2col":
+        grid = (triton.cdiv(c * 9 * b * p * q, 512), x.shape[0])
+        _s2_pack_dw_columns[grid](x, packed_x, b, c, h, w, p, q, 512, num_warps=4)
+        return
+    if layout in ("nhwc", "nhwc_padded", "nhwc_round_x"):
+        padded = layout == "nhwc_padded"
+        packed_hw = packed_x.shape[2] * packed_x.shape[3]
+        grid = (b * triton.cdiv(packed_hw, 32), triton.cdiv(c, 32), x.shape[0])
+        _tiled_pack_dw_nhwc[grid](x, packed_x, b, c, h, w, 32, padded,
+                                 layout == "nhwc_round_x" and precision == "tf32",
+                                 num_warps=4)
+        return
+    grid = (triton.cdiv(b * c * h * w, 512), x.shape[0])
+    _tiled_pack_dw_input[grid](x, packed_x, b, c, p, q, 512, num_warps=4)
+
+
+def _launch_tiled_dw_full(x, d, dw, db, workspace, plan, precision, *, packed_x=None):
+    if packed_x is None:
+        _launch_tiled_dw(x, d, dw, db, workspace, plan, precision)
+        if workspace is not None:
+            _launch_tiled_dw_reduce(dw, db, workspace, plan)
+        return
+    g = x.shape[0]
+    chunk = packed_x.shape[0]
+    for first in range(0, g, chunk):
+        part = slice(first, min(first + chunk, g))
+        xp, dp, dwp, dbp = x[part], d[part], dw[part], db[part]
+        _launch_tiled_dw_input_pack(xp, packed_x, plan, precision)
+        _launch_tiled_dw(xp, dp, dwp, dbp, workspace, plan, precision, packed_x=packed_x)
+        if workspace is not None:
+            _launch_tiled_dw_reduce(dwp, dbp, workspace, plan)
+
+
+def _launch_tiled_f4(x, weight, d, dx, dw, db, workspace, precision):
+    # Use the v26 joint transforms and shared activation buffer. Only the
+    # two GEMMs change tile and precision; the transforms remain FP32.
+    def dx_gemm(u, v, m, active, c, o):
+        bn = 16 if m.shape[-1] <= 16 else 32 if m.shape[-1] <= 32 else 64
+        launch_f4_dx_gemm_schedule(u, v, m, active, c, o, 32, bn, 32, 4,
+                                    precision=precision)
+
+    def dw_gemm(v, e, u, active, c, o, add):
+        bn = 32 if c < 64 else 64
+        bk = 16 if e.shape[-1] <= 16 else 32
+        launch_f4_gemm_schedule(v, e, u, active, c, o, add, 32, bn, bk, 4,
+                               precision=precision)
+
+    launch_joint_f4(x, weight, d, dx, dw, db, workspace, dx_gemm, dw_gemm, compact_tail=True)
+
+
+@functools.lru_cache(maxsize=512)
+def _large_batch_f4_plan(shape, geometry, precision, *, expanded=False):
+    g, b, c, o, h, w, _, _, r, s = shape
+    channels_ok = (c == o and 64 <= c <= 512 and c % 64 == 0) if expanded else (c, o) == (128, 128)
+    if (precision != "tf32x3" or b < (2 if expanded else 100) or not channels_ok
+            or min(h, w) < (4 if expanded else 8) or (not expanded and (h % 4 or w % 4))
+            or (r, s, *geometry) != (3, 3, (1, 1), (1, 1), (1, 1))):
+        return None
+    total = b * triton.cdiv(h, 4) * triton.cdiv(w, 4)
+    per_tile = 36 * (2 * o + c) * 4
+    coefficients = 36 * c * o * 4
+    best = None
+    for split in (1, 2, 4):
+        for streamed in (False, True):
+            # The three-by-three output has one quarter of the F4 coefficients.
+            # Merging chunks here leaves more room for tiles at large C.
+            spatial_merge = expanded and streamed and c > 128
+            fixed = coefficients * (1 + split * (1 + (streamed and not spatial_merge)))
+            if spatial_merge:
+                fixed += 9 * c * o * 4
+            group_limit = min(g, WORKSPACE_LIMIT_BYTES // (fixed + 32 * per_tile))
+            for groups in range(1, group_limit + 1):
+                capacity = (WORKSPACE_LIMIT_BYTES // groups - fixed) // per_tile // 32 * 32
+                chunks = triton.cdiv(total, capacity)
+                if streamed != (chunks > 1):
+                    continue
+                capacity = triton.cdiv(triton.cdiv(total, chunks), 32) * 32
+                if split > 1 and capacity <= 256 * (split // 2):
+                    continue
+                waves = triton.cdiv(g, groups)
+                # Prefer a bounded reduction per CTA at equal launch counts.
+                score = (waves * chunks, max(0, triton.cdiv(capacity, split) - 512),
+                         waves, split, -groups)
+                if best is None or score < best[0]:
+                    best = score, dict(groups=groups, tiles=capacity, total_tiles=total,
+                                       split_k=split, streamed=streamed, spatial_merge=spatial_merge,
+                                       workspace_bytes=groups * (fixed + capacity * per_tile))
+    return best[1] if best is not None else None
+
+
+def _run_f4_large_batch(x, weight, d, plan):
+    x, weight, d = (t.contiguous() for t in (x, weight, d))
+    g, b, c, h, w = x.shape
+    o = weight.shape[1]
+    dx, dw, db = torch.empty_like(x), torch.empty_like(weight), x.new_empty((g, o))
+    groups, capacity = plan["groups"], plan["tiles"]
+    split, total, streamed = plan["split_k"], plan["total_tiles"], plan["streamed"]
+    spatial_merge = plan["spatial_merge"]
+    e = x.new_empty((groups, 36, o, capacity))
+    shared = x.new_empty((groups, 36, c, capacity))
+    m = x.new_empty((groups, 36, c, capacity))
+    u = x.new_empty((groups, 36, c, o))
+    sums = x.new_empty((groups, split, 36, o, c))
+    if spatial_merge:
+        correction = x.new_empty((groups, o, c, 3, 3))
+    else:
+        correction = torch.empty_like(sums) if streamed else sums
+    for first in range(0, g, groups):
+        part = slice(first, first + groups)
+        xp, dp, dxp, dwp, dbp = x[part], d[part], dx[part], dw[part], db[part]
+        active = xp.shape[0]
+        launch_f4_pack_weight_dx(weight[part], u)
+        for start in range(0, total, capacity):
+            width = min(capacity, triton.cdiv(total - start, 32) * 32)
+            if width == capacity:
+                ep, vp, mp = e, shared, m
+            else:
+                ep, vp, mp = (t.view(-1)[:active * 36 * c * width]
+                              .view(active, 36, c, width) for t in (e, shared, m))
+            launch_f4_joint_pack_d(dp, vp, ep, start)
+            _wg_f4_bias_chunk[(o, active)](
+                ep, dbp, o, width, start != 0, triton.next_power_of_2(width), num_warps=4)
+            launch_f4_dx_gemm_schedule(u, vp, mp, active, c, o, 64, 64, 32, 4,
+                                       precision="tf32x3")
+            launch_f4_dx_output(mp, dxp, start)
+            launch_f4_pack_x(xp, vp, start)
+            add = start != 0
+            _wg_f4_gemm[(triton.cdiv(o, 32) * triton.cdiv(c, 64), active, 36 * split)](
+                vp, ep, sums, c, o, width, add and not spatial_merge, 32, 64, 32, "tf32x3",
+                split, correction, streamed and not spatial_merge, num_warps=4, num_stages=2,
+                enable_fp_fusion=False)
+            if spatial_merge or start + width >= total:
+                if split > 1:
+                    _wg_f4_reduce_splits[(triton.cdiv(36 * o * c, 256), active)](
+                        sums, 36 * o * c, split, 256, num_warps=4)
+                _wg_f4_inverse[(triton.cdiv(active * o * c, 64),)](
+                    sums, dwp, active, c, o, 64, split, correction, spatial_merge,
+                    add, num_warps=4)
+    return dx, dw, db
+
+
+@torch.no_grad()
+def _run_tiled(x, weight, d, stride, padding, dilation, groups, algorithm, precision,
+               *, dx_schedule=None, dw_schedule=None, large_batch_tc=None, measured_auto=False):
+    geometry = _pair(stride), _pair(padding), _pair(dilation)
+    shape = _validate_general(x, weight, d, *geometry, groups)
+    if precision != "ieee" and (torch.version.hip is not None or _tiled_device(x.device)[0] < 8):
+        raise ValueError("Tensor Core mode requires an NVIDIA GPU with SM80 or newer")
+    schedules_default = dx_schedule is None and dw_schedule is None
+    if measured_auto and algorithm == "auto" and schedules_default and large_batch_tc is not False:
+        measured = _measured_tc_algorithm(x, shape, geometry)
+        if measured == "v11_joint_bmm":
+            return conv_bwd_v11_joint_bmm(x, weight, d, *geometry, groups)
+        if measured is not None:
+            algorithm = measured
+    if algorithm == "torch_stem7":
+        _, _, c, _, _, _, _, _, r, s = shape
+        if ((c, r, s, *geometry) != (3, 7, 7, (2, 2), (3, 3), (1, 1))
+                or not schedules_default or not torch.backends.cudnn.enabled):
+            raise ValueError("torch_stem7 requires RGB 7x7/s2/p3/d1 with cuDNN enabled and default schedules")
+        with torch.cuda.device(x.device):
+            x, weight, d = (t.contiguous() for t in (x, weight, d))
+            return _torch_stem7_bwd(x, weight, d, geometry)
+    explicit_f4 = algorithm in ("winograd_f4_large_batch", "winograd_f4_equal_channels")
+    auto_f4 = (large_batch_tc is None or large_batch_tc) and algorithm == "auto" and schedules_default
+    if explicit_f4 or auto_f4:
+        large_plan = _large_batch_f4_plan(
+            shape, geometry, precision, expanded=algorithm == "winograd_f4_equal_channels")
+        if large_plan is not None and schedules_default:
+            with torch.cuda.device(x.device):
+                return _run_f4_large_batch(x, weight, d, large_plan)
+        if explicit_f4:
+            raise ValueError(f"{algorithm} requires eligible 3x3/s1/p1 equal-channel inputs "
+                             "with TF32x3, workspace, and the default dX/dW schedule")
+    if algorithm == "auto":
+        algorithm, dx_schedule, dw_schedule = _tiled_auto_options(
+            x, shape, geometry, precision, dx_schedule, dw_schedule)
+    algorithm = _tiled_algorithm(shape, geometry, algorithm)
+    if algorithm == "winograd_f4" and precision == "tf32":
+        raise ValueError("winograd_f4 requires tf32x3 or ieee to limit transform-domain error")
+    plan = _tiled_plan(x, weight, d, shape, geometry, algorithm,
+                       dx_schedule=dx_schedule, dw_schedule=dw_schedule)
+    g, _, _, o = shape[:4]
+    with torch.cuda.device(x.device):
+        x, weight, d = (t.contiguous() for t in (x, weight, d))
+        dx, dw, db = torch.empty_like(x), torch.empty_like(weight), x.new_empty((g, o))
+        if algorithm == "winograd_f4":
+            workspace = joint_f4_workspace_flat(x, d, plan=plan["f4"])
+            _launch_tiled_f4(x, weight, d, dx, dw, db, workspace, precision)
+        else:
+            workspace = x.new_empty(plan["dx_workspace"]) if plan["dx_workspace"] else None
+            _launch_tiled_dx(d, weight, dx, workspace, plan, precision)
+            del workspace
+            workspace = x.new_empty(plan["dw_workspace"]) if plan["dw_workspace"] else None
+            packed_x_shape = plan["packed_x_workspace"]
+            packed_x = x.new_empty(packed_x_shape) if packed_x_shape else None
+            _launch_tiled_dw_full(x, d, dw, db, workspace, plan, precision, packed_x=packed_x)
+    return dx, dw, db
+
+
+def conv_bwd(x,weight,grad_output,stride=1,padding=1,dilation=1,groups=1,*,
+             algorithm="auto",dx_schedule=None,tensor_core=False,precision=None,
+             dw_schedule=None,large_batch_tc=None):
     """Direct-call group-first convolution backward with automatic selection.
 
     Inputs and outputs use ``[G,B,C,H,W]``, ``[G,O,C,R,S]`` and
@@ -3779,9 +4375,57 @@ def conv_bwd(x,weight,grad_output,stride=1,padding=1,dilation=1,groups=1,*,algor
     The signature intentionally matches the user-facing baseline.
     "auto" uses v26 measured overrides. "custom_auto" selects a custom kernel
     by the v24 rules. "torch_group_first" and "torch_g1" explicitly use Torch.
-    For the explicit small-B BMM-dX controls, dx_schedule="width_f4" or
-    "stream4" replaces only dX. None uses the selected algorithm as supplied.
+    Auto uses IEEE implicit for the standard 7x7/s2/p3 stem and 3x3/s1/p1
+    inputs with a spatial dimension of one.
+    For the explicit v26 small-B BMM-dX controls, dx_schedule="width_f4" or
+    "stream4" replaces only dX.
+
+    tensor_core=True selects the new Triton path (TF32x3 by default, or
+    precision="tf32"). It accepts contiguous or strided FP32 tensors and
+    returns FP32 gradients without changing PyTorch precision flags.
+    The tiled auto path selects measured plans for the ten A5000 B=10
+    regression points. Explicit algorithms and schedules remain available.
+    Choose auto, implicit, implicit_packed, rgb_columns, winograd_f4, or
+    s2_parity_packed or s2_columns. The stride-2 providers require 3x3/s2/p1/d1.
+    Winograd requires TF32x3 or IEEE because its inverse transforms can amplify
+    single-TF32 rounding error.
+    TF32x3 auto mode selects streamed F(4,3) for eligible dense Conv3 shapes.
+    On measured A5000 B=50/500 dense shapes, tensor_core=True without an
+    explicit precision selects F4 or v11. Measured B=50 RGB 7x7/s2 stems
+    use per-group ATen with the caller's cuDNN settings. Use
+    large_batch_tc=False for the original TC path.
+    Explicit algorithm="winograd_f4_equal_channels" enables bounded F4 in
+    TF32x3 mode for equal input and output channels that are multiples of 64
+    from 64 through 512, with B>=2 and spatial dimensions of 4 or more.
+    For a tiled IEEE control use tensor_core=False and precision="ieee" with
+    algorithm="auto". Leaving these options unspecified retains v26.
+    With implicit_packed on dense 8x8/B=1, dw_schedule selects an explicit
+    dW tile while using the same packed dX. The n64_k64_flat schedule tiles
+    contiguous [C*R*S] coefficients instead of using a CTA per filter tap.
+    With B>1, flat_k16, flat_k32, flat_k64, and flat_n64_k32 select
+    contiguous coefficient tiles for implicit_packed (8x8/s1) and
+    s2_parity_packed (s2).
+    On aligned B>1 packed paths, dx_schedule may be wide_c, narrow_n, narrow_k, wide_k,
+    coeff_pack or wide_c_coeff_pack. With even-sized stride-2 inputs,
+    parity_x_k16 and parity_x_k32 pack x by input pixel parity before dW.
+    nhwc_k32 and nhwc_m64_k32 use a channels-last dW input workspace.
+    im2col_k32 and im2col_k64 materialize contiguous stride-2 dW columns.
+    wide_spatial expands the parity dX spatial tile to 128.
+    s2_columns contracts all taps together before folding them into dX.
+    dx_schedule="columns_pack_dy" also packs dY into [G,O,B*P*Q].
+    dx_schedule="columns_n64" widens the column GEMM's spatial tile.
+    columns_n64_center writes even/even dX directly from the GEMM, storing
+    columns only for the other taps. The explicit NHWC trials can pack a
+    zero halo, turn off split-K, or use a 128-channel tap-major tile.
+    columns_n128 uses a wider column tile and eight warps. The tap_planes_k32
+    and tap_planes_k64 dW schedules pack horizontal shifts with a one-row
+    vertical halo and round packed X once in TF32 mode.
     """
+    if tensor_core or precision is not None or algorithm in _TILED_ALGORITHMS or dw_schedule is not None:
+        mode = _tiled_precision(tensor_core, precision)
+        return _run_tiled(x, weight, grad_output, stride, padding, dilation, groups, algorithm, mode,
+                          dx_schedule=dx_schedule, dw_schedule=dw_schedule,
+                          large_batch_tc=large_batch_tc, measured_auto=tensor_core and precision is None)
     if dx_schedule is not None:
         if dx_schedule not in ("width_f4", "stream4") or algorithm not in (
                 "v21_bmm_dx", "v21_bmm_dx_fused_dw", "v23_f4_bmm_dw"):
@@ -3802,6 +4446,9 @@ def conv_bwd(x,weight,grad_output,stride=1,padding=1,dilation=1,groups=1,*,algor
             algorithm = _select_auto_algorithm(x,weight,grad_output,metadata)
         else:
             algorithm = _select_algorithm_metadata(*metadata)
+        if algorithm == "implicit":
+            return _run_tiled(x, weight, grad_output, stride, padding, dilation, groups,
+                              "implicit", "ieee")
     if algorithm in _V21_ALGORITHMS:
         return _run_v21(x, weight, grad_output, stride, padding, dilation, groups, algorithm, dx_schedule)
     provider = _ALGORITHM_TABLE.get(algorithm)

@@ -40,6 +40,14 @@ from utils_flex import build_global_group_mask, fuse_params_with_mask,recover_pa
 
 layout = 'f_f'
 
+def validate_mask(mask):
+    active = [i for i, keep in enumerate(mask) if keep == 1]
+    if any(keep not in (0, 1) for keep in mask) or not active:
+        raise ValueError('fuse_mask_list must contain 0/1 and at least one 1')
+    if active != list(range(active[0], active[-1] + 1)):
+        raise ValueError('active fuse lanes must be contiguous')
+    return active
+
 
 def split_half_snd_dim(param_list, fuse_mask_list):
     """切分 group-first 激活 [G*B,...]，部分保留时复制到独立 storage。"""
@@ -64,6 +72,37 @@ def split_half_snd_dim(param_list, fuse_mask_list):
             output.append(part.clone(memory_format=torch.contiguous_format))
 
     return output
+
+def resolve_fuse_mask(args):
+    """Resolve either the legacy explicit mask or the K/family shorthand."""
+    mask = getattr(args, 'fuse_mask_list', None)
+    k = getattr(args, 'K', None)
+    family = getattr(args, 'family', None)
+
+    if k is None and family is None:
+        if mask is None:
+            raise ValueError('Specify --fuse_mask_list or both --K and --family')
+        validate_mask(mask)
+        return mask
+
+    if k is None or family is None:
+        raise ValueError('--K and --family must be specified together')
+    if not isinstance(k, int) or isinstance(k, bool) or k < 1:
+        raise ValueError('--K must be a positive integer')
+    if family not in ('1-0', '1-1'):
+        raise ValueError('--family must be 1-0 or 1-1')
+
+    generated = [1] * k
+    if family == '1-0':
+        generated += [0] * k
+
+    if mask is not None:
+        validate_mask(mask)
+        if list(mask) != generated:
+            raise ValueError('--fuse_mask_list conflicts with --K/--family')
+        return mask
+    return generated
+
 
 def view_falf_fst_dim(weights, Fuse, bwd_Fuse):
     """
@@ -168,6 +207,16 @@ def pack_expert_groups(trajectories, fuse_mask_list, target_epoch):
 
 
 def main(args):
+    if args.fuse_mask_list is None:
+        args.fuse_mask_list = resolve_fuse_mask(args)
+
+    validate_mask(args.fuse_mask_list)
+    # args.Fuse = str(len(args.fuse_mask_list))
+    # FP32 Tensor Core/TF32 policy: set once before model creation or training.
+    torch.backends.cudnn.allow_tf32 = args.TensorCore
+    torch.backends.cuda.matmul.allow_tf32 = args.TensorCore
+    print(f"TensorCore: {args.TensorCore}")
+
     args.model = 'ConvNet' # conv file 目前写死比较好。
     fuse_mask_list = args.fuse_mask_list 
     bwd_Fuse = sum(fuse_mask_list)
@@ -650,10 +699,10 @@ def main(args):
                     feat_w
                 )
                 x_lin,x_out,dx_out = split_half_snd_dim([x_lin,x_out,dx_out],fuse_mask_list)
-                dx_conv3, dx_norm3, dx_pool3,  dconv3_w , dconv3_b ,dnorm3_w ,dnorm3_b = ConvBlock_bwd1_2(x_conv3, x_norm3, x_pool3, conv3_w, norm3_w, dx_lin, Fuse=Fuse, v_fuse=args.v_fuse, layout=layout)
+                dx_conv3, dx_norm3, dx_pool3,  dconv3_w , dconv3_b ,dnorm3_w ,dnorm3_b = ConvBlock_bwd1_2(x_conv3, x_norm3, x_pool3, conv3_w, norm3_w, dx_lin, Fuse=Fuse, v_fuse=args.v_fuse, layout=layout, use_tc=args.TensorCore)
                 del dx_lin
                 x_conv3, x_norm3, x_pool3, dx_norm3, dx_pool3 = split_half_snd_dim([x_conv3, x_norm3, x_pool3, dx_norm3, dx_pool3],fuse_mask_list)
-                dx_conv2, dx_norm2, dx_pool2, dconv2_w , dconv2_b ,dnorm2_w ,dnorm2_b = ConvBlock_bwd1_2(x_conv2, x_norm2, x_pool2, conv2_w, norm2_w, dx_conv3, Fuse=Fuse, v_fuse=args.v_fuse, layout=layout)
+                dx_conv2, dx_norm2, dx_pool2, dconv2_w , dconv2_b ,dnorm2_w ,dnorm2_b = ConvBlock_bwd1_2(x_conv2, x_norm2, x_pool2, conv2_w, norm2_w, dx_conv3, Fuse=Fuse, v_fuse=args.v_fuse, layout=layout, use_tc=args.TensorCore)
                 x_conv2, x_norm2, x_pool2, dx_norm2, dx_pool2 = split_half_snd_dim([x_conv2, x_norm2, x_pool2, dx_norm2, dx_pool2 ],fuse_mask_list)
                 del dx_conv3
                 # _, dx_norm1, dx_pool1, dconv1_w , dconv1_b ,dnorm1_w ,dnorm1_b = ConvBlock_bwd1_2(x_conv1, x_norm1, x_pool1, conv1_w, norm1_w, dx_conv2, Fuse=Fuse)
@@ -666,7 +715,7 @@ def main(args):
                 x_pool1 = split_half_snd_dim([x_pool1 ],fuse_mask_list)[0]
                 dx_pool1 = split_half_snd_dim([dx_pool1],fuse_mask_list)[0]
                 # del dx_pool_d1
-                _, dconv1_w, dconv1_b = conv_bwd(x_conv1, conv1_w, grad_output=dx_norm1, groups=Fuse,layout=layout)
+                _, dconv1_w, dconv1_b = conv_bwd(x_conv1, conv1_w, grad_output=dx_norm1, groups=Fuse,layout=layout, use_tc=args.TensorCore)
                 x_conv1 = split_half_snd_dim([x_conv1 ],fuse_mask_list)[0]
                 dx_norm1 = split_half_snd_dim([dx_norm1 ],fuse_mask_list)[0]
                 grad = [dconv1_w , dconv1_b ,dnorm1_w ,dnorm1_b, dconv2_w , dconv2_b ,dnorm2_w ,dnorm2_b,dconv3_w , dconv3_b ,dnorm3_w ,dnorm3_b,dlin_w, dlin_b]
@@ -750,9 +799,9 @@ def main(args):
             # ddx_conv2, dxconv1_d2, _,dx_norm1_d2,_ = ConvBlock_double_bwd(x_conv1, x_norm1, x_pool1, dx_norm1, dx_pool1, \
             #                                                                 ddx_conv, conv1_w, norm1_w,ddconv1_w, ddconv1_b, ddnorm1_w, ddnorm1_b,bwd_Fuse  )
             # del ddx_conv,dx_norm1,dx_pool1
-            ddx_norm, dxconv1_d2, _ = conv_double_bwd(ddx_conv, ddconv1_w, ddconv1_b, dx_norm1, conv1_w, x_conv1, groups_=bwd_Fuse,layout=layout )
+            ddx_norm, dxconv1_d2, _ = conv_double_bwd(ddx_conv, ddconv1_w, ddconv1_b, dx_norm1, conv1_w, x_conv1, groups_=bwd_Fuse,layout=layout, use_tc=args.TensorCore )
             del ddx_conv,ddconv1_w,ddconv1_b, dx_norm1
-            ddx_pool, dx_norm1_d2, _ = insNormNRelu_double_bwd(ddx_norm, ddnorm1_w, ddnorm1_b, dx_pool1, x_pool1, norm1_w, x_norm1, v_fuse=args.v_fuse)
+            ddx_pool, dx_norm1_d2, _ = insNormNRelu_double_bwd(ddx_norm, ddnorm1_w, ddnorm1_b, dx_pool1, x_pool1, norm1_w, x_norm1, v_fuse=args.v_fuse, layout=layout)
             del ddx_norm,dx_pool1,ddnorm1_w,ddnorm1_b
             ddx_conv2 = avgPool_double_bwd(ddx_pool)    
             del ddx_pool
@@ -763,10 +812,10 @@ def main(args):
             del dlin_w, dlin_b
 
             ddx_conv3, dxconv2_d2, _,dx_norm2_d2,_ = ConvBlock_double_bwd(x_conv2, x_norm2, x_pool2, dx_norm2, dx_pool2, \
-                                                                            ddx_conv2,conv2_w, norm2_w, ddconv2_w, ddconv2_b, ddnorm2_w, ddnorm2_b,bwd_Fuse, v_fuse=args.v_fuse ,layout=layout)
+                                                                            ddx_conv2,conv2_w, norm2_w, ddconv2_w, ddconv2_b, ddnorm2_w, ddnorm2_b,bwd_Fuse, v_fuse=args.v_fuse ,layout=layout, use_tc=args.TensorCore)
             del ddx_conv2,dx_norm2,dx_pool2
             ddx_lin, dxconv3_d2, _,dx_norm3_d2,_ = ConvBlock_double_bwd(x_conv3, x_norm3, x_pool3, dx_norm3, dx_pool3, \
-                                                                        ddx_conv3, conv3_w,norm3_w, ddconv3_w, ddconv3_b, ddnorm3_w, ddnorm3_b,bwd_Fuse, v_fuse=args.v_fuse ,layout=layout)
+                                                                        ddx_conv3, conv3_w,norm3_w, ddconv3_w, ddconv3_b, ddnorm3_w, ddnorm3_b,bwd_Fuse, v_fuse=args.v_fuse ,layout=layout, use_tc=args.TensorCore)
             del ddx_conv3,dx_norm3,dx_pool3
             ddx_out, dx_lin_d2, _ = grouped_linear_double_bwd(x_lin,lin_w, dx_out, ddx_lin, ddlin_w ,ddlin_b ,bwd_Fuse, setup='conv')
             del dx_out, ddx_lin
@@ -785,11 +834,11 @@ def main(args):
             
             dx_lin_d1 += dx_lin_d2 
             del x_lin,dx_out_d1,dx_lin_d2
-            dx_conv3_d1 , _ ,_ ,_ ,_ = ConvBlock_bwd2_1(x_conv3, x_norm3, x_pool3,conv3_w, norm3_w, dx_lin_d1,dx_norm3_d2,dxconv3_d2 ,Fuse=bwd_Fuse, v_fuse=args.v_fuse ,layout=layout)
+            dx_conv3_d1 , _ ,_ ,_ ,_ = ConvBlock_bwd2_1(x_conv3, x_norm3, x_pool3,conv3_w, norm3_w, dx_lin_d1,dx_norm3_d2,dxconv3_d2 ,Fuse=bwd_Fuse, v_fuse=args.v_fuse ,layout=layout, use_tc=args.TensorCore)
             del dx_norm3_d2,dxconv3_d2, x_conv3, x_norm3,x_pool3,dx_lin_d1
-            dx_conv2_d1 , _ ,_ ,_ ,_ = ConvBlock_bwd2_1(x_conv2, x_norm2, x_pool2, conv2_w, norm2_w, dx_conv3_d1,dx_norm2_d2,dxconv2_d2 ,Fuse=bwd_Fuse, v_fuse=args.v_fuse,layout=layout)
+            dx_conv2_d1 , _ ,_ ,_ ,_ = ConvBlock_bwd2_1(x_conv2, x_norm2, x_pool2, conv2_w, norm2_w, dx_conv3_d1,dx_norm2_d2,dxconv2_d2 ,Fuse=bwd_Fuse, v_fuse=args.v_fuse,layout=layout, use_tc=args.TensorCore)
             del dx_norm2_d2,dxconv2_d2, x_conv2, x_norm2,x_pool2,dx_conv3_d1
-            dx_conv1_d1 , _ ,_ ,_ ,_ = ConvBlock_bwd2_1(x_conv1, x_norm1, x_pool1,conv1_w, norm1_w, dx_conv2_d1,dx_norm1_d2,dxconv1_d2 ,Fuse=bwd_Fuse, v_fuse=args.v_fuse,layout=layout)
+            dx_conv1_d1 , _ ,_ ,_ ,_ = ConvBlock_bwd2_1(x_conv1, x_norm1, x_pool1,conv1_w, norm1_w, dx_conv2_d1,dx_norm1_d2,dxconv1_d2 ,Fuse=bwd_Fuse, v_fuse=args.v_fuse,layout=layout, use_tc=args.TensorCore)
             del dx_norm1_d2,dxconv1_d2, x_conv1, x_norm1,x_pool1, dx_conv2_d1
             # ddw_output = [ddconv1_w,ddconv1_b,ddnorm1_w,ddnorm1_b,ddconv2_w,ddconv2_b,ddnorm2_w,ddnorm2_b,ddconv3_w,ddconv3_b,ddnorm3_w,ddnorm3_b,ddlin_w,ddlin_b ]
             # if args.use_barrier:
@@ -846,9 +895,25 @@ def main(args):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Parameter Processing')
-    parser.add_argument(   '--fuse_mask_list',   type=int,   nargs='+',       required=True,        help='fuse mask list, e.g. 1 1 0')
+    # parser.add_argument(   '--fuse_mask_list',   type=int,   nargs='+',       required=True,        help='fuse mask list, e.g. 1 1 0')
+    parser.add_argument(
+    '--fuse_mask_list',
+    type=int,
+    nargs='+',
+    default=None,
+    help='fuse mask list, e.g. 1 1 0'
+    )
     parser.add_argument('--Fuse', type=str, default="1", help='num of models being stacked')
     parser.add_argument('--v_fuse', action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument('--TensorCore', '--use-tc',
+                        action=argparse.BooleanOptionalAction, default=False,
+                        help='use tensor core or not')
+    parser.add_argument('--datalayout', type=str, choices=('b_f', 'f_f'),
+                        default='b_f', help='activation layout (f_f: ConvNet/ResNet18 only)') # 本项目一定是layout版本。只是防止报错
+    parser.add_argument('--K', '--k', dest='K', type=int, default=None,
+                        help='parallelism: number of active backward lanes')
+    parser.add_argument('--family', choices=('1-0', '1-1'), default=None,
+                        help='1-1: K ones; 1-0: K ones followed by K zeros')
     parser.add_argument('--use-barrier', dest='use_barrier', action=argparse.BooleanOptionalAction, default=False, help='use explicit cuda.synchronize timing')
     parser.add_argument('--split-fwd-barrier', action=argparse.BooleanOptionalAction, default=False, help='split timing of fwd & bwd')
     parser.add_argument('--AccTest', type=bool, default=False, help='num of models being stacked')

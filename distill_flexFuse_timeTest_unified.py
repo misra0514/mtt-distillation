@@ -10,6 +10,9 @@ Example (replace data/buffer paths as needed):
   python distill_flexFuse_timeTest_unified.py --model ResNet18 \
     --fuse_mask_list 1 0 --v_fuse --load_all --syn_steps 1 \
     --Iteration 30 --expert_epochs 1 --max_files 1 --max_experts 1
+Alternatively, use --K 2 --family 1-0 for mask 1 1 0 0, or
+--K 2 --family 1-1 for mask 1 1. K is the active backward Fuse.
+The legacy --fuse_mask_list interface remains supported.
 Add --use-barrier for synchronized system/kernel times; additionally add
 --split-fwd-barrier to split syn/backward. Without barrier, only total time is
 synchronized; the legacy 'kernel time( without barrier)' is host elapsed time.
@@ -64,6 +67,37 @@ def validate_mask(mask):
     if active != list(range(active[0], active[-1] + 1)):
         raise ValueError('active fuse lanes must be contiguous')
     return active
+
+
+def resolve_fuse_mask(args):
+    """Resolve either the legacy explicit mask or the K/family shorthand."""
+    mask = getattr(args, 'fuse_mask_list', None)
+    k = getattr(args, 'K', None)
+    family = getattr(args, 'family', None)
+
+    if k is None and family is None:
+        if mask is None:
+            raise ValueError('Specify --fuse_mask_list or both --K and --family')
+        validate_mask(mask)
+        return mask
+
+    if k is None or family is None:
+        raise ValueError('--K and --family must be specified together')
+    if not isinstance(k, int) or isinstance(k, bool) or k < 1:
+        raise ValueError('--K must be a positive integer')
+    if family not in ('1-0', '1-1'):
+        raise ValueError('--family must be 1-0 or 1-1')
+
+    generated = [1] * k
+    if family == '1-0':
+        generated += [0] * k
+
+    if mask is not None:
+        validate_mask(mask)
+        if list(mask) != generated:
+            raise ValueError('--fuse_mask_list conflicts with --K/--family')
+        return mask
+    return generated
 
 
 def active_slices(shape_list, mask):
@@ -191,19 +225,19 @@ def make_student(args, channel, num_classes, im_size):
         from networks.networks_Fuse import Conv_Flexfuse
         model = Conv_Flexfuse(channel=channel, num_classes=num_classes,
                              im_size=im_size, Fuse=int(args.Fuse), v_fuse=args.v_fuse,
-                             layout=args.datalayout)
+                             layout=args.datalayout, use_tc = args.TensorCore)
     elif args.model == 'VGG11':
         from networks.networks_Fuse import VGG11_Flexfuse
         model = VGG11_Flexfuse(channel, num_classes, Fuse=int(args.Fuse),
-                              im_size=im_size, v_fuse=args.v_fuse, layout=args.datalayout)
+                              im_size=im_size, v_fuse=args.v_fuse, layout=args.datalayout, use_tc = args.TensorCore)
     elif args.model == 'ResNet18':
         from networks.networks_Fuse import ResNet18_FlexFuse
         model = ResNet18_FlexFuse(channel=channel, num_classes=num_classes,
                                   Fuse=int(args.Fuse), v_fuse=args.v_fuse,
-                                  layout=args.datalayout)
+                                  layout=args.datalayout, use_tc = args.TensorCore)
     else:
         model = get_network('ViTFlexFuse' + args.Fuse, channel, num_classes, im_size,
-                            dist=False, v_fuse=args.v_fuse)
+                            dist=False, v_fuse=args.v_fuse, use_tc = args.TensorCore)
     return ReparamModule(model.to(args.device))
 
 
@@ -320,6 +354,15 @@ def run_iteration(args, student, image_syn, label_syn, syn_lr, optimizer_img,
 
 
 def main(args):
+    # args.fuse_mask_list = resolve_fuse_mask(args)
+    if args.fuse_mask_list is None:
+        args.fuse_mask_list = resolve_fuse_mask(args)
+
+    validate_mask(args.fuse_mask_list)
+    args.Fuse = str(len(args.fuse_mask_list))
+    if( not args.TensorCore): # 这个基本只对B first layout有效，ffirst layout在参数接口上显式控制。
+        torch.backends.cudnn.allow_tf32 = False
+        torch.backends.cuda.matmul.allow_tf32 = False
     validate_mask(args.fuse_mask_list)
     if args.datalayout not in ('b_f', 'f_f'):
         raise ValueError("datalayout must be 'b_f' or 'f_f'")
@@ -466,11 +509,17 @@ def main(args):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Parameter Processing')
-    parser.add_argument(   '--fuse_mask_list',   type=int,   nargs='+',       required=True,        help='fuse mask list, e.g. 1 1 0')
+    parser.add_argument('--fuse_mask_list', type=int, nargs='+', default=None,
+                        help='explicit fuse mask, e.g. 1 1 0 (alternative to --K/--family)')
+    parser.add_argument('--K', '--k', dest='K', type=int, default=None,
+                        help='parallelism: number of active backward lanes')
+    parser.add_argument('--family', choices=('1-0', '1-1'), default=None,
+                        help='1-1: K ones; 1-0: K ones followed by K zeros')
     parser.add_argument('--datalayout', type=str, choices=('b_f', 'f_f'),
                         default='b_f', help='activation layout (f_f: ConvNet/ResNet18 only)')
     parser.add_argument('--Fuse', type=str, default="1", help='num of models being stacked')
     parser.add_argument('--v_fuse', action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument('--TensorCore',action=argparse.BooleanOptionalAction, default=False, help='use tensor core or not')
     parser.add_argument('--use-barrier', '--use_barrier', dest='use_barrier', action=argparse.BooleanOptionalAction, default=False, help='use explicit cuda.synchronize timing')
     parser.add_argument('--split-fwd-barrier', '--split_fwd_barrier', dest='split_fwd_barrier', action=argparse.BooleanOptionalAction, default=False, help='split timing of fwd & bwd')
     parser.add_argument('--AccTest', type=parse_bool, default=False, help='num of models being stacked')
@@ -514,6 +563,10 @@ if __name__ == '__main__':
     parser.add_argument('--max_experts', type=int, default=None, help='number of experts to read per file (leave as None unless doing ablations)')
     parser.add_argument('--force_save', action='store_true', help='this will save images for 50ipc')
     args = parser.parse_args()
+    try:
+        resolve_fuse_mask(args)
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.split_fwd_barrier and not args.use_barrier:
         parser.error('--split-fwd-barrier requires --use-barrier')
     main(args)

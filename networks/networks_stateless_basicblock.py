@@ -1308,7 +1308,7 @@ def grouped_instancenorm_fwd(x, weight, bias, eps=1e-5, v_fuse = True):
 # 一阶导数：
 #########################
 
-def conv_bwd( x, weight,grad_output, stride=1, padding=1, dilation=1, groups=1, layout = 'b_f'):
+def conv_bwd( x, weight,grad_output, stride=1, padding=1, dilation=1, groups=1, layout = 'b_f', use_tc=True):
     if layout == 'b_f':
         grad_x, grad_weight, grad_bias = conv_bwd_bfrist( x, weight,grad_output, stride=stride, padding=padding, dilation=dilation, groups=groups)
     elif layout == 'f_f':
@@ -1320,6 +1320,7 @@ def conv_bwd( x, weight,grad_output, stride=1, padding=1, dilation=1, groups=1, 
             x_g, w_g, dy_g,
             stride=stride, padding=padding,
             dilation=dilation, groups=groups,
+            tensor_core=use_tc
         )
 
         grad_x = grad_x.view_as(x)
@@ -1424,6 +1425,7 @@ def conv_double_bwd(ggI_opt, ggW_r_opt, ggb_opt, gO_r, weight_r, input,
     output_mask     = [True, True, True],   # 返回 ggO, gI, gW
     layout = 'b_f',
     plan = None, # 
+    use_tc = True
     ):
     # ggI_opt输入梯度的梯度； ggW_r_opt： w的二阶梯度？； ggb_opt：b的二阶梯度？； gO_r一阶导数的输入gradoutput； input 是conv的input？
     # 返回：输出tensor（grad_output)的二阶梯度。 gI：x的梯度累计； gw weight的梯度累计； bias 应该没有梯度。
@@ -1464,6 +1466,7 @@ def conv_double_bwd(ggI_opt, ggW_r_opt, ggb_opt, gO_r, weight_r, input,
             transposed_, output_padding_,
             1,  # 内层 channel groups；外层 G 已包含在 tensor.shape[0]
             output_mask,
+            tensor_core=use_tc,
         )
 
         ggO = None if ggO is None else ggO.view_as(gO_r)

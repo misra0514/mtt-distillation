@@ -31,20 +31,20 @@ linear_double_bwd, conv_double_bwd, insNormNRelu_double_bwd, insNormNRelu_double
 from test_script.script_fuseParallel.base import instanceNorm_backward
 
 
-def ConvBlock_bwd1_2(x_conv, x_norm, x_pool, conv_w, norm_w, dx_lin_d1, Fuse =2, v_fuse = True, layout = 'b_f'):
+def ConvBlock_bwd1_2(x_conv, x_norm, x_pool, conv_w, norm_w, dx_lin_d1, Fuse =2, v_fuse = True, layout = 'b_f', use_tc=True):
     # double bwd 的bwd阶段。区别与1-2的主要特点是有dx_norm_d2？ 然后dxnorm 和dxpool 也需要
     dx_pool_d1 = avgPool_bwd( x_pool, grad_output= dx_lin_d1 )
 
     dx_norm_d1, d_norm_weight, d_norm_bias = insNormNRelu_bwd(x_norm, norm_w, x_pool, grad_output=dx_pool_d1, v_fuse=v_fuse, layout = layout )
 
     # del dx_pool_d1
-    dx_conv_d1, d_conv_weight_d1, d_conv_bias_d1 = conv_bwd(x_conv, conv_w, grad_output=dx_norm_d1, groups=Fuse,layout = layout)
+    dx_conv_d1, d_conv_weight_d1, d_conv_bias_d1 = conv_bwd(x_conv, conv_w, grad_output=dx_norm_d1, groups=Fuse,layout = layout, use_tc=use_tc)
     # del dx_norm_d1
     
     return dx_conv_d1, dx_norm_d1, dx_pool_d1, d_conv_weight_d1, d_conv_bias_d1 , d_norm_weight, d_norm_bias
 
 
-def ConvBlock_bwd2_1(x_conv, x_norm, x_pool, conv_w, norm_w, dx_lin_d1, dx_norm_d2=None, dxconv_d2=None, Fuse =2, v_fuse=True,layout = 'b_f'):
+def ConvBlock_bwd2_1(x_conv, x_norm, x_pool, conv_w, norm_w, dx_lin_d1, dx_norm_d2=None, dxconv_d2=None, Fuse =2, v_fuse=True,layout = 'b_f', use_tc=True):
     # double bwd 的bwd阶段。区别与1-2的主要特点是有dx_norm_d2？
     dx_pool_d1 = avgPool_bwd( x_pool, grad_output= dx_lin_d1 )
     dx_norm_d1, d_norm_weight, d_norm_bias = insNormNRelu_bwd(x_norm, norm_w, x_pool, grad_output=dx_pool_d1, v_fuse=v_fuse, layout = layout )
@@ -52,7 +52,7 @@ def ConvBlock_bwd2_1(x_conv, x_norm, x_pool, conv_w, norm_w, dx_lin_d1, dx_norm_
     del dx_pool_d1
     if dx_norm_d2 is not None:
         dx_norm_d1 += dx_norm_d2
-    dx_conv_d1, d_conv_weight_d1, d_conv_bias_d1 = conv_bwd(x_conv, conv_w, grad_output=dx_norm_d1, groups=Fuse, layout = layout)
+    dx_conv_d1, d_conv_weight_d1, d_conv_bias_d1 = conv_bwd(x_conv, conv_w, grad_output=dx_norm_d1, groups=Fuse, layout = layout, use_tc=use_tc)
     del dx_norm_d1
     if dxconv_d2 is not None:
         dx_conv_d1 += dxconv_d2
@@ -76,8 +76,8 @@ def ConvBlock_bwd2_1(x_conv, x_norm, x_pool, conv_w, norm_w, dx_lin_d1, dx_norm_
 
 
 
-def ConvBlock_double_bwd(x_conv, x_norm, x_pool, dx_norm, dx_pool, ddx_conv, conv_w, norm_w,ddcon_w, ddconv_b, ddnorm_w, ddnorm_b, Fuse=2, v_fuse=True, layout = 'b_f', output_mask=(True, True, True)):
-    ddx_norm, dxconv_d2, dconvw_d2 = conv_double_bwd(ddx_conv, ddcon_w, ddconv_b, dx_norm, conv_w, x_conv, groups_=Fuse, layout=layout, output_mask=output_mask)
+def ConvBlock_double_bwd(x_conv, x_norm, x_pool, dx_norm, dx_pool, ddx_conv, conv_w, norm_w,ddcon_w, ddconv_b, ddnorm_w, ddnorm_b, Fuse=2, v_fuse=True, layout = 'b_f', output_mask=(True, True, True), use_tc=True):
+    ddx_norm, dxconv_d2, dconvw_d2 = conv_double_bwd(ddx_conv, ddcon_w, ddconv_b, dx_norm, conv_w, x_conv, groups_=Fuse, layout=layout, output_mask=output_mask, use_tc=use_tc)
     ddx_pool, dx_norm_d2, dnormw_d2 = insNormNRelu_double_bwd(ddx_norm, ddnorm_w, ddnorm_b, dx_pool, x_pool, norm_w, x_norm, v_fuse=v_fuse, layout = layout)
     del ddx_norm
     ddx_lin = avgPool_double_bwd(ddx_pool)
@@ -97,7 +97,7 @@ def conv3_bwd(
     x_conv1, x_norm1, x_pool1,
     dx_norm1_d2, dxconv1_d2,
     model,
-    Fuse, v_fuse=True, layout=None
+    Fuse, v_fuse=True, layout=None, use_tc=True
 ):
     # TODO: 不知道干什么用的。注释掉？
     # 使用之后从2737 继续上涨至3141.177734375。需要注意！！
@@ -106,13 +106,13 @@ def conv3_bwd(
     dx_lin_d1 = dx_lin_d1.reshape_as(x_lin)
     del x_lin, dx_out_d1, _ 
     dx_lin_d1 += dx_lin_d2 
-    dx_conv3_d1 , _ ,_ ,_ ,_ = ConvBlock_bwd2_1(x_conv3, x_norm3, x_pool3, model.conv3.weight, model.norm3.weight, dx_lin_d1,dx_norm3_d2,dxconv3_d2 ,Fuse=Fuse, v_fuse=v_fuse, layout=layout)
+    dx_conv3_d1 , _ ,_ ,_ ,_ = ConvBlock_bwd2_1(x_conv3, x_norm3, x_pool3, model.conv3.weight, model.norm3.weight, dx_lin_d1,dx_norm3_d2,dxconv3_d2 ,Fuse=Fuse, v_fuse=v_fuse, layout=layout, use_tc=use_tc)
     del dx_norm3_d2,dxconv3_d2, x_conv3, x_norm3,x_pool3,dx_lin_d1
 
-    dx_conv2_d1 , _ ,_ ,_ ,_ = ConvBlock_bwd2_1(x_conv2, x_norm2, x_pool2, model.conv2.weight, model.norm2.weight, dx_conv3_d1,dx_norm2_d2,dxconv2_d2 ,Fuse=Fuse, v_fuse=v_fuse, layout=layout)
+    dx_conv2_d1 , _ ,_ ,_ ,_ = ConvBlock_bwd2_1(x_conv2, x_norm2, x_pool2, model.conv2.weight, model.norm2.weight, dx_conv3_d1,dx_norm2_d2,dxconv2_d2 ,Fuse=Fuse, v_fuse=v_fuse, layout=layout, use_tc=use_tc)
     del dx_norm2_d2,dxconv2_d2, x_conv2, x_norm2,x_pool2,dx_conv3_d1
 
-    dx_conv1_d1 , _ ,_ ,_ ,_ = ConvBlock_bwd2_1(x_conv1, x_norm1, x_pool1, model.conv1.weight, model.norm1.weight, dx_conv2_d1,dx_norm1_d2,dxconv1_d2 ,Fuse=Fuse, v_fuse=v_fuse, layout=layout)
+    dx_conv1_d1 , _ ,_ ,_ ,_ = ConvBlock_bwd2_1(x_conv1, x_norm1, x_pool1, model.conv1.weight, model.norm1.weight, dx_conv2_d1,dx_norm1_d2,dxconv1_d2 ,Fuse=Fuse, v_fuse=v_fuse, layout=layout, use_tc=use_tc)
     del dx_norm1_d2,dxconv1_d2, x_conv1, x_norm1,x_pool1, dx_conv2_d1
     return dx_conv1_d1
 
@@ -120,17 +120,17 @@ def conv3_bwd(
 # 使用这个函数的话，mem 从2717 --> 2737.099609375（有上涨。）
 def conv3_double_bwd(x_conv1,x_norm1, x_pool1,x_conv2,x_norm2, x_pool2,x_conv3,x_norm3, x_pool3, x_lin,x_out ,dx_norm1, dx_norm2,dx_norm3,dx_pool1,dx_pool2,dx_pool3,
                      dconv1_w,dconv1_b,dnorm1_w,dnorm1_b,dconv2_w,dconv2_b,dnorm2_w,dnorm2_b,dconv3_w,dconv3_b,dnorm3_w,dnorm3_b,dlin_w,ddlin_b,ddx_conv,dx_out,
-                      model, Fuse=2 ,v_fuse=True, layout = 'b_f'):
+                      model, Fuse=2 ,v_fuse=True, layout = 'b_f', use_tc=True):
     ddx_conv2, dxconv1_d2, _,dx_norm1_d2,_ = ConvBlock_double_bwd(x_conv1, x_norm1, x_pool1, dx_norm1, dx_pool1, \
-                                                                    ddx_conv, model.conv1.weight, model.norm1.weight,dconv1_w*2, dconv1_b*2, dnorm1_w*2, dnorm1_b*2,Fuse, v_fuse=v_fuse, layout=layout, output_mask=(True, True, False) )
+                                                                    ddx_conv, model.conv1.weight, model.norm1.weight,dconv1_w*2, dconv1_b*2, dnorm1_w*2, dnorm1_b*2,Fuse, v_fuse=v_fuse, layout=layout, output_mask=(True, True, False), use_tc=use_tc )
     del ddx_conv,dx_norm1,dx_pool1,dconv1_w,dconv1_b,dnorm1_w,dnorm1_b
 
     ddx_conv3, dxconv2_d2, _,dx_norm2_d2,_ = ConvBlock_double_bwd(x_conv2, x_norm2, x_pool2, dx_norm2, dx_pool2, \
-                                                                    ddx_conv2, model.conv2.weight, model.norm2.weight,dconv2_w*2, dconv2_b*2, dnorm2_w*2, dnorm2_b*2,Fuse, v_fuse=v_fuse, layout=layout, output_mask=(True, True, False) )
+                                                                    ddx_conv2, model.conv2.weight, model.norm2.weight,dconv2_w*2, dconv2_b*2, dnorm2_w*2, dnorm2_b*2,Fuse, v_fuse=v_fuse, layout=layout, output_mask=(True, True, False), use_tc=use_tc )
     del ddx_conv2,dx_norm2,dx_pool2
 
     ddx_lin, dxconv3_d2, _,dx_norm3_d2,_ = ConvBlock_double_bwd(x_conv3, x_norm3, x_pool3, dx_norm3, dx_pool3, \
-                                                                ddx_conv3, model.conv3.weight, model.norm3.weight,dconv3_w*2, dconv3_b*2, dnorm3_w*2, dnorm3_b*2,Fuse, v_fuse=v_fuse, layout=layout, output_mask=(True, True, False))
+                                                                ddx_conv3, model.conv3.weight, model.norm3.weight,dconv3_w*2, dconv3_b*2, dnorm3_w*2, dnorm3_b*2,Fuse, v_fuse=v_fuse, layout=layout, output_mask=(True, True, False), use_tc=use_tc)
     del ddx_conv3,dx_norm3,dx_pool3
 
     ddx_out, dx_lin_d2, _ = linearFused_double_bwd(x_lin,model.linear.weight, dx_out, ddx_lin, dlin_w*2 ,ddlin_b*2, Fuse, layout=layout)
@@ -144,7 +144,7 @@ def conv3_double_bwd(x_conv1,x_norm1, x_pool1,x_conv2,x_norm2, x_pool2,x_conv3,x
 
 def BasicBlock_bwd(
     activates, weights, grad_output,
-    SCstride=1, Fuse=1, v_fuse=True, layout='b_f'
+    SCstride=1, Fuse=1, v_fuse=True, layout='b_f', use_tc=True
 ):
     # -------- unpack activates --------
     x_conv1 = activates["x_conv1"]
@@ -175,7 +175,7 @@ def BasicBlock_bwd(
 
     dx_conv2, dconv2w, _ = conv_bwd(
         x_conv2, conv2w, grad_output=dx_bn2,
-        groups=Fuse, layout=layout
+        groups=Fuse, layout=layout, use_tc=use_tc
     )
 
     dx_bn1, dbn1w, dbn1b = insNormNRelu_bwd(
@@ -185,7 +185,7 @@ def BasicBlock_bwd(
 
     dx_main, dconv1w, _ = conv_bwd(
         x_conv1, conv1w, grad_output=dx_bn1,
-        stride=SCstride, groups=Fuse, layout=layout
+        stride=SCstride, groups=Fuse, layout=layout, use_tc=use_tc
     )
 
     dbno2 = grad_output
@@ -202,7 +202,7 @@ def BasicBlock_bwd(
         dx_short, dconvscw, _ = conv_bwd(
             x_conv1, convscw, grad_output=dx_bnsc,
             stride=SCstride, padding=0,
-            groups=Fuse, layout=layout
+            groups=Fuse, layout=layout, use_tc=use_tc
         )
 
         dx_in = dx_main + dx_short
@@ -240,7 +240,7 @@ def BasicBlock_bwd(
 def BasicBlock_bwd2_1(
     activates, weights, d2_activates,
     grad_output, SCstride=1, Fuse=1,
-    v_fuse=True, layout='b_f'
+    v_fuse=True, layout='b_f', use_tc=True
 ):
     x_conv1 = activates["x_conv1"]
     x_bn1   = activates["x_bn1"]
@@ -276,7 +276,7 @@ def BasicBlock_bwd2_1(
 
     dx_conv2, dw, db = conv_bwd(
         x_conv2, conv2w, grad_output=dx_bn2,
-        groups=Fuse, layout=layout
+        groups=Fuse, layout=layout, use_tc=use_tc
     )
 
     del dx_bn2, dw, db
@@ -294,7 +294,7 @@ def BasicBlock_bwd2_1(
 
     dx_conv1_main, dw, db = conv_bwd(
         x_conv1, conv1w, grad_output=dx_bn1,
-        stride=SCstride, groups=Fuse, layout=layout
+        stride=SCstride, groups=Fuse, layout=layout, use_tc=use_tc
     )
 
     del dx_bn1, dw, db
@@ -310,7 +310,7 @@ def BasicBlock_bwd2_1(
         dx_conv1_sc, dw, db = conv_bwd(
             x_conv1, convscw, grad_output=dx_bnsc,
             stride=SCstride, padding=0,
-            groups=Fuse, layout=layout
+            groups=Fuse, layout=layout, use_tc=use_tc
         )
 
         del dx_bnsc, dw, db
@@ -324,7 +324,7 @@ def BasicBlock_bwd2_1(
 def BasicBlock_double_bwd(
     activates, d_activates, weights, dd_weights,
     ddgrad_in, SCstride=1, Fuse=1,
-    v_fuse=True, layout='b_f'
+    v_fuse=True, layout='b_f', use_tc=True
 ):
     ddx_conv1 = ddgrad_in
 
@@ -360,7 +360,7 @@ def BasicBlock_double_bwd(
         ddx_conv1, ddconv1w, None,
         d_activates["dx_bn1"], conv1w, x_conv1,
         stride_=[SCstride, SCstride],
-        groups_=Fuse, layout=layout, output_mask=(True, True, False)
+        groups_=Fuse, layout=layout, output_mask=(True, True, False), use_tc=use_tc
     )
 
     del dconv1w_d2
@@ -381,7 +381,7 @@ def BasicBlock_double_bwd(
     ddx_bn2, dx_conv2_d2, dconv2w_d2 = conv_double_bwd(
         ddx_conv2, ddconv2w, None,
         d_activates["dx_bn2"], conv2w, x_conv2,
-        groups_=Fuse, layout=layout, output_mask=(True, True, False)
+        groups_=Fuse, layout=layout, output_mask=(True, True, False), use_tc=use_tc
     )
 
     del ddx_conv2, dconv2w_d2
@@ -404,7 +404,7 @@ def BasicBlock_double_bwd(
             d_activates["dx_bnsc"], convscw, x_conv1,
             stride_=[SCstride, SCstride],
             padding_=[0, 0],
-            groups_=Fuse, layout=layout, output_mask=(True, True, False)
+            groups_=Fuse, layout=layout, output_mask=(True, True, False), use_tc=use_tc
         )
 
         del dconvscw_d2
@@ -431,17 +431,17 @@ def BasicBlock_double_bwd(
     return ddO_main, d_activates
 
 
-def conv_norm_relu_bwd(x, x_bn,x_block,convw, bnw, grad_output, Fuse = 1  , v_fuse=True, layout = 'b_f'):
+def conv_norm_relu_bwd(x, x_bn,x_block,convw, bnw, grad_output, Fuse = 1  , v_fuse=True, layout = 'b_f', use_tc=True):
     dx_bn, dbnw, dbnb = insNormNRelu_bwd(x_bn, bnw,output=x_block, grad_output=grad_output, v_fuse=v_fuse, layout = layout)
-    _, dconvw ,_ = conv_bwd(x, convw, grad_output=dx_bn, groups= Fuse, layout = layout)
+    _, dconvw ,_ = conv_bwd(x, convw, grad_output=dx_bn, groups= Fuse, layout = layout, use_tc=use_tc)
     return dx_bn, dbnw, dbnb, dconvw
 
 def conv_norm_relu_double_bwd(x, x_bn, x_block, dx_bn, dx_block, ddx_conv,
                               convw, bnw, ddconvw, ddbnw, ddbnb,
-                              Fuse=1, v_fuse=True, layout='b_f'):
+                              Fuse=1, v_fuse=True, layout='b_f', use_tc=True):
     ddx_bn, dx_conv_d2, _ = conv_double_bwd(
         ddx_conv, ddconvw, None, dx_bn, convw, x,
-        groups_=Fuse, layout=layout, output_mask=(True, True, False))
+        groups_=Fuse, layout=layout, output_mask=(True, True, False), use_tc=use_tc)
     del dx_bn, ddx_conv, _
     ddx_block, dx_bn_d2, _ = insNormNRelu_double_bwd(
         ddx_bn, ddbnw, ddbnb, dx_block, x_block, bnw, x_bn,

@@ -14,3 +14,8 @@ testlog*
 # test_script/stateless_conv_double_bwd/*.txt
 test_layout/*
 *.cvs
+
+# Ignore all txt file
+s under test_layout
+/test_layout/**/*.txt
+id[0-9][0-9]_*/

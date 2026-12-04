@@ -38,7 +38,7 @@ linear_double_bwd, conv_double_bwd, insNormNRelu_double_bwd, avgPool_bwd, crossE
 from utils_flex import build_global_group_mask, fuse_params_with_mask,split_half_snd_dim,recover_params,set_random_seed
 
 
-from networks.grouped_kernels.grouped_conv_double_bwd import grouped_conv2d
+from networks.grouped_kernels.grouped_conv_fwd import grouped_conv2d
 from networks.networks_stateless_basicblock import grouped_instancenorm_fwd as groupd_instance_norm
 
 
@@ -253,7 +253,8 @@ class NormActive(nn.Module):
 
 class Conv_Flexfuse_backup(nn.Module):
     # 区别就是加上了v_fuse的开关。v_fuse=True的时候，使用NormActive；否则使用InstanceNorm2d。
-    def __init__(self, channel=3, num_classes=10, net_width=128, net_depth=3, net_act='relu', net_norm='instancenorm', net_pooling='maxpooling', im_size = (32,32), Fuse=2, v_fuse=True):
+    # vfuse 和 tc 在这里没有意义。
+    def __init__(self, channel=3, num_classes=10, net_width=128, net_depth=3, net_act='relu', net_norm='instancenorm', net_pooling='maxpooling', im_size = (32,32), Fuse=2, v_fuse=True, use_tc=True):
         super(Conv_Flexfuse_backup, self).__init__()
         self.Fuse = Fuse
         self.v_fuse = v_fuse
@@ -326,10 +327,11 @@ class Conv_Flexfuse_backup(nn.Module):
 
 class Conv_Flexfuse(nn.Module):
     # 
-    def __init__(self, channel=3, num_classes=10, net_width=128, net_depth=3, net_act='relu', net_norm='instancenorm', net_pooling='maxpooling', im_size = (32,32), Fuse=2, v_fuse=True, layout="b_f"):
+    def __init__(self, channel=3, num_classes=10, net_width=128, net_depth=3, net_act='relu', net_norm='instancenorm', net_pooling='maxpooling', im_size = (32,32), Fuse=2, v_fuse=True, layout="b_f", use_tc=True):
         super(Conv_Flexfuse, self).__init__()
         self.Fuse = Fuse
         self.v_fuse = v_fuse
+        self.use_tc = use_tc
         self.layout = layout
         if layout not in ("b_f", "f_f"):
             raise ValueError("layout must be b_f or f_f")
@@ -505,7 +507,7 @@ class Conv_Flexfuse(nn.Module):
             weights["convw"],
             weights["normw"],
             grad_output,
-            Fuse=Fuse, v_fuse=self.v_fuse, layout=self.layout,
+            Fuse=Fuse, v_fuse=self.v_fuse, layout=self.layout, use_tc=self.use_tc,
         )
         d_acts = {
             "dx_norm": dx_norm,
@@ -600,7 +602,7 @@ class Conv_Flexfuse(nn.Module):
             b1["x_conv"],
             w1["convw"],
             grad_output=dx_norm1,
-            groups=Fuse, layout=self.layout,
+            groups=Fuse, layout=self.layout, use_tc=self.use_tc,
         )
         del _
         if active_range is not None:
@@ -738,7 +740,7 @@ class Conv_Flexfuse(nn.Module):
             da1["dx_norm"],
             w1["convw"],
             b1["x_conv"],
-            groups_=Fuse, layout=self.layout, output_mask=(True, True, False),
+            groups_=Fuse, layout=self.layout, output_mask=(True, True, False), use_tc=self.use_tc,
         )
         del ddx_conv, _
         ddx_pool1, dx_norm1_d2, _ = insNormNRelu_double_bwd(
@@ -780,7 +782,7 @@ class Conv_Flexfuse(nn.Module):
                 dd["ddconvb"],
                 dd["ddnormw"],
                 dd["ddnormb"],
-                Fuse, v_fuse=self.v_fuse, layout=self.layout, output_mask=(True, True, False),
+                Fuse, v_fuse=self.v_fuse, layout=self.layout, output_mask=(True, True, False), use_tc=self.use_tc,
             )
             d2_cache[idx] = {
                 "dxconv_d2": dxconv_d2,
@@ -876,7 +878,7 @@ class Conv_Flexfuse(nn.Module):
                 g,
                 c["dx_norm_d2"],
                 c["dxconv_d2"],
-                Fuse=Fuse, v_fuse=self.v_fuse, layout=self.layout,
+                Fuse=Fuse, v_fuse=self.v_fuse, layout=self.layout, use_tc=self.use_tc,
             )
             blocks[idx] = None
             d2_cache[idx] = None
@@ -964,7 +966,7 @@ class Conv_Flexfuse(nn.Module):
             dx_pool = self._split_tensor_by_fuse(dx_pool, active_range, split_cache)
 
             g, dconv_w, dconv_b = conv_bwd(
-                block["x_conv"], w["convw"], grad_output=dx_norm, groups=Fuse, layout=self.layout)
+                block["x_conv"], w["convw"], grad_output=dx_norm, groups=Fuse, layout=self.layout, use_tc=self.use_tc)
             self._add_bwd2_1_correction(g, old_block.pop("dxconv_d2"), active_range)
             old_blocks[idx] = None
             del old_block
@@ -993,10 +995,11 @@ class Conv_Flexfuse(nn.Module):
 
 
 class BasicBlock_Flexfuse(nn.Module):
-    def __init__(self, in_channels, out_channels,   net_width=128, net_depth=3, net_act='relu', net_norm='instancenorm', net_pooling='maxpooling', im_size = (32,32), stride=1, Fuse = 1,v_fuse=True, layout="b_f"):
+    def __init__(self, in_channels, out_channels,   net_width=128, net_depth=3, net_act='relu', net_norm='instancenorm', net_pooling='maxpooling', im_size = (32,32), stride=1, Fuse = 1,v_fuse=True, layout="b_f", use_tc=True):
         # 注意一下这个basic block已经把 fuse隔离在外面了。内部init的时候再扩充in out channel
         super().__init__()
         self.v_fuse = v_fuse
+        self.use_tc = use_tc
         if layout not in ("b_f", "f_f"):
             raise ValueError("layout must be 'b_f' or 'f_f'")
         self.layout = layout
@@ -1048,10 +1051,11 @@ class BasicBlock_Flexfuse(nn.Module):
         return out, activates
 
 class ResNet18_FlexFuse(nn.Module):
-    def __init__(self, channel=3, num_classes=10, Fuse=1,v_fuse=True, layout="b_f"):
+    def __init__(self, channel=3, num_classes=10, Fuse=1,v_fuse=True, layout="b_f", use_tc=True):
         super().__init__()
         self.Fuse = Fuse
         self.v_fuse = v_fuse
+        self.use_tc = use_tc
         if layout not in ("b_f", "f_f"):
             raise ValueError("layout must be 'b_f' or 'f_f'")
         self.layout = layout
@@ -1076,7 +1080,7 @@ class ResNet18_FlexFuse(nn.Module):
             stage = nn.ModuleList()
             for block_id in range(num_blocks):
                 stride = first_stride if block_id == 0 else 1
-                stage.append(BasicBlock_Flexfuse(blk_in_ch, out_ch, stride=stride, Fuse=Fuse,v_fuse=v_fuse,layout=self.layout))
+                stage.append(BasicBlock_Flexfuse(blk_in_ch, out_ch, stride=stride, Fuse=Fuse,v_fuse=v_fuse,layout=self.layout, use_tc=self.use_tc))
                 blk_in_ch = out_ch
             self.stages.append(stage)
         self.pool = nn.AdaptiveAvgPool2d((1, 1))
@@ -1325,7 +1329,7 @@ class ResNet18_FlexFuse(nn.Module):
             blk = flat_blocks[i]
             activates_i = tape["blocks"][i]
             weights_i = self.get_block_weights(blk)
-            g, d_activates_i, d_weights_i = BasicBlock_bwd( activates_i, weights_i, grad_output=g, SCstride=blk.conv1.stride[0],Fuse=Fuse,v_fuse=self.v_fuse, layout=self.layout)
+            g, d_activates_i, d_weights_i = BasicBlock_bwd( activates_i, weights_i, grad_output=g, SCstride=blk.conv1.stride[0],Fuse=Fuse,v_fuse=self.v_fuse, layout=self.layout, use_tc=self.use_tc)
             d_activates_list[i] = d_activates_i
             d_weights_list[i]   = d_weights_i
             self._split_block_saved_for_double_bwd(
@@ -1334,7 +1338,7 @@ class ResNet18_FlexFuse(nn.Module):
             del activates_i, weights_i
         dx_block = g
         del g
-        dx_bn, dbnw, dbnb, dconvw = conv_norm_relu_bwd( x_conv, x_bn, x_block, self.conv.weight, self.bn.weight, grad_output=dx_block, Fuse=Fuse, v_fuse=self.v_fuse, layout=self.layout )
+        dx_bn, dbnw, dbnb, dconvw = conv_norm_relu_bwd( x_conv, x_bn, x_block, self.conv.weight, self.bn.weight, grad_output=dx_block, Fuse=Fuse, v_fuse=self.v_fuse, layout=self.layout, use_tc=self.use_tc )
         d_stem_tensors["dx_bn"] = dx_bn
         d_stem_tensors["dx_block"] = dx_block
         self._split_stem_saved_for_double_bwd(
@@ -1410,7 +1414,7 @@ class ResNet18_FlexFuse(nn.Module):
         ddbnb = dd_stem_tensors.pop("ddbnb")
         ddfcw = dd_stem_tensors.pop("ddfcw")
         ddfcb = dd_stem_tensors.pop("ddfcb")
-        ddx_bn, dx_conv_d2, _ = conv_double_bwd( ddx_conv, ddconvw, None,dx_bn, stem_weights["convw"], x, groups_=Fuse, layout=self.layout, output_mask=(True, True, False))
+        ddx_bn, dx_conv_d2, _ = conv_double_bwd( ddx_conv, ddconvw, None,dx_bn, stem_weights["convw"], x, groups_=Fuse, layout=self.layout, output_mask=(True, True, False), use_tc=self.use_tc)
         del dx_bn, ddx_conv, ddconvw, _
         # InstanceNorm statistics are per sample/channel; affine mapping is layout-dependent.
         # TODO:这里不知道为什么分开做了bwd。现在改成统一的接口了。
@@ -1431,7 +1435,7 @@ class ResNet18_FlexFuse(nn.Module):
             dd_weights_i = dd_weights_list[i]
             dd_cur, _ = BasicBlock_double_bwd(
                 activates_i, d_activates_i, weights_i, dd_weights_i, ddgrad_in=dd_cur,
-                SCstride=blk.conv1.stride[0], Fuse= Fuse,  v_fuse=self.v_fuse, layout=self.layout )
+                SCstride=blk.conv1.stride[0], Fuse= Fuse,  v_fuse=self.v_fuse, layout=self.layout, use_tc=self.use_tc )
             clear_tensorlists(dd_weights_i)
             dd_weights_list[i] = None
             del activates_i, d_activates_i, weights_i, dd_weights_i
@@ -1461,7 +1465,7 @@ class ResNet18_FlexFuse(nn.Module):
             d2_activates_i = d_activates_list[i]
             if weights_i["convscw"] is None:
                 d2_activates_i.setdefault("dx_bnsc_d2", None)
-            g = BasicBlock_bwd2_1( activates_i, weights_i, d2_activates_i,grad_output=g, SCstride=blk.conv1.stride[0], Fuse = Fuse, v_fuse=self.v_fuse, layout=self.layout)
+            g = BasicBlock_bwd2_1( activates_i, weights_i, d2_activates_i,grad_output=g, SCstride=blk.conv1.stride[0], Fuse = Fuse, v_fuse=self.v_fuse, layout=self.layout, use_tc=self.use_tc)
             clear_tensorlists(activates_i, d2_activates_i, weights_i)
             tape["blocks"][i] = None
             d_activates_list[i] = None
@@ -1480,7 +1484,7 @@ class ResNet18_FlexFuse(nn.Module):
         del dx_block_d1
         dx_bn_d1 += dx_bn_d2
         del dx_bn_d2
-        dx_conv, _, _ = conv_bwd( x, stem_weights["convw"], grad_output=dx_bn_d1,groups=Fuse, layout=self.layout)
+        dx_conv, _, _ = conv_bwd( x, stem_weights["convw"], grad_output=dx_bn_d1,groups=Fuse, layout=self.layout, use_tc=self.use_tc)
         del dx_bn_d1, _
         dx_conv += dx_conv_d2
         return dx_conv
@@ -2512,10 +2516,11 @@ class ViT_FlexFuse(nn.Module):
         mlp_dim=256,
         dropout=0.0,
         Fuse=1,
-        v_fuse=False,
+        v_fuse=False, use_tc=True,
     ):
         super().__init__()
         self.Fuse = Fuse
+        self.use_tc = use_tc
         self.in_channels = in_channels
         self.num_classes = num_classes
         # 保留旧名字，避免你后面的 bwd 代码要大改
@@ -2908,7 +2913,7 @@ class ViT_FlexFuse(nn.Module):
         dx_patch = dx_flat.transpose(1, 2).contiguous().view_as(x_patch)
         # [B, Fuse*D, Hp, Wp]
         dx_in, dpatchw, _ = conv_bwd( x_in, self.patch_embed.weight, grad_output=dx_patch,
-            stride=self.patch_embed.stride[0],  padding=self.patch_embed.padding[0], groups=Fuse )
+            stride=self.patch_embed.stride[0],  padding=self.patch_embed.padding[0], groups=Fuse, use_tc=self.use_tc )
         if self.patch_embed.bias is not None:
             dpatchb = dx_patch.sum(dim=(0, 2, 3))
         else:
@@ -3074,7 +3079,7 @@ class ViT_FlexFuse(nn.Module):
         ddpatchw = get_dd("ddpatchw", "dpatchw")
         ddpatchb = get_dd("ddpatchb", "dpatchb")
         dd_dx_patch, x_in_d2, _ = conv_double_bwd( ddgrad_in, ddpatchw, ddpatchb, dx_patch, patch_w,
-            x_in, stride_=list(self.patch_embed.stride), padding_=list(self.patch_embed.padding), groups_=Fuse, output_mask=(True, True, False))
+            x_in, stride_=list(self.patch_embed.stride), padding_=list(self.patch_embed.padding), groups_=Fuse, output_mask=(True, True, False), use_tc=self.use_tc)
         del dx_patch, ddgrad_in, _
         d_activates["x_in_d2"] = x_in_d2
         # ==================================================
@@ -3444,7 +3449,7 @@ class ViT_FlexFuse(nn.Module):
         # 8. patch_embed conv bwd
         # ==================================================
         dx_in, _, _ = conv_bwd( x_in, patch_w, grad_output=dx_patch,
-            stride=self.patch_embed. stride[0], padding=self.patch_embed.padding[0],groups=Fuse )
+            stride=self.patch_embed. stride[0], padding=self.patch_embed.padding[0],groups=Fuse, use_tc=self.use_tc )
         # Inject d2 wrt forward input x_in from patch conv double-bwd.
         x_in_d2 = d_activates.pop("x_in_d2")
         assert x_in_d2.shape == dx_in.shape
@@ -3576,13 +3581,14 @@ class VGG11_Flexfuse(nn.Module):
            512, 512, 'A', 512, 512, 'A')
 
     def __init__(self, channel=3, num_classes=10, Fuse=1,
-                 im_size=(32, 32), v_fuse=False, layout="b_f"):
+                 im_size=(32, 32), v_fuse=False, layout="b_f", use_tc=True):
         super().__init__()
         self.Fuse = int(Fuse)
         self.channel = channel
         self.num_classes = num_classes
         self.im_size = tuple(im_size)
         self.v_fuse = v_fuse
+        self.use_tc = use_tc
         self.layout = layout
         if layout not in ("b_f", "f_f"):
             raise ValueError("layout must be b_f or f_f")
@@ -3611,7 +3617,17 @@ class VGG11_Flexfuse(nn.Module):
                         norm.bias.zero_()
                 layers.extend([conv, norm, nn.ReLU(inplace=False)])
                 in_channels = out_channels
-        layers.append(nn.AvgPool2d(1, 1))
+        # layers.append(nn.AvgPool2d(1, 1))
+        h, w = self.im_size
+        if channel == 1:
+            h += 4
+            w += 4
+        for item in self.CFG:
+            if item == 'A':
+                h //= 2
+                w //= 2
+        pool_size = h if h == w else (h, w)
+        layers.append(nn.AvgPool2d(pool_size, pool_size))
         self.features = nn.Sequential(*layers)
         self.classifier = GroupedLinear(512, num_classes, self.Fuse, layout=self.layout)
 
@@ -3756,7 +3772,7 @@ class VGG11_Flexfuse(nn.Module):
             g, dconv_w, dconv_b = conv_bwd(
                 block['x_conv'], w['convw'],
                 grad_output=dx_norm, groups=fuse, layout=self.layout,
-                stride=conv.stride, padding=conv.padding, dilation=conv.dilation)
+                stride=conv.stride, padding=conv.padding, dilation=conv.dilation, use_tc=self.use_tc)
 
             d_activates_list[idx] = {'dx_pool': dx_pool, 'dx_norm': dx_norm}
             if keep_weight_dicts:
@@ -3952,7 +3968,7 @@ class VGG11_Flexfuse(nn.Module):
                 da['dx_norm'], w['convw'], b['x_conv'], groups_=fuse,
                 stride_=self._pair(conv.stride), padding_=self._pair(conv.padding),
                 dilation_=self._pair(conv.dilation), layout=self.layout,
-                output_mask=(True, True, False))
+                output_mask=(True, True, False), use_tc=self.use_tc)
             del _
             dd_cur, dx_norm_d2, _ = insNormNRelu_double_bwd(
                 ddx_norm, dd['ddnormw'], dd['ddnormb'],
@@ -4016,6 +4032,7 @@ class VGG11_Flexfuse(nn.Module):
             # This is the only convolution result needed in bwd2_1.
             conv = self.features[b['feature_idx']]
             if self.layout == "b_f":
+                # Native PyTorch has no use_tc keyword; uses the caller's cuDNN TF32 setting.
                 g = torch.nn.grad.conv2d_input(
                     b['x_conv'].shape, w['convw'], dx_norm_total,
                     stride=conv.stride, padding=conv.padding,
@@ -4026,7 +4043,7 @@ class VGG11_Flexfuse(nn.Module):
                 g, _, _ = conv_bwd(
                     b['x_conv'], w['convw'], grad_output=dx_norm_total,
                     stride=conv.stride, padding=conv.padding,
-                    dilation=conv.dilation, groups=fuse, layout=self.layout)
+                    dilation=conv.dilation, groups=fuse, layout=self.layout, use_tc=self.use_tc)
                 del _
             g += dxconv_d2
             if release_intermediates:
@@ -4076,7 +4093,8 @@ class GroupedConv2d(nn.Conv2d):
 class Conv_Flexfuse_datalayout(nn.Module):
     # 更新新的datalayout。
     # pool，relu，norm 不需要修改。 conv / linear替换成为最新的代码
-    def __init__(self, channel=3, num_classes=10, net_width=128, net_depth=3, net_act='relu', net_norm='instancenorm', net_pooling='maxpooling', im_size = (32,32), Fuse=2, v_fuse=True):
+    # 这里的use tc 和 vfuse一样没啥用？ fwd不涉及tc目前。
+    def __init__(self, channel=3, num_classes=10, net_width=128, net_depth=3, net_act='relu', net_norm='instancenorm', net_pooling='maxpooling', im_size = (32,32), Fuse=2, v_fuse=True, use_tc=True):
         super(Conv_Flexfuse_datalayout, self).__init__()
         self.Fuse = Fuse
         self.layout = "f_f"

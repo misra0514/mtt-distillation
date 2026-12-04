@@ -26,6 +26,10 @@ warnings.filterwarnings("ignore", category=DeprecationWarning)
 #     os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":16:8"  # 保证 CUDA 计算稳定（仅对 PyTorch 1.8+ 有效）
 # set_random_seed(42)
 def main(args):
+    if( not args.TensorCore):
+        torch.backends.cudnn.allow_tf32 = False
+        torch.backends.cuda.matmul.allow_tf32 = False
+
     if (args.AccTest):
         set_random_seed(42)
         args.Iteration = 0
@@ -583,6 +587,7 @@ if __name__ == '__main__':
     parser.add_argument('--use-barrier', dest='use_barrier', action=argparse.BooleanOptionalAction, default=False, help='use explicit cuda.synchronize timing')
     parser.add_argument('--split-fwd-barrier', action=argparse.BooleanOptionalAction, default=False, help='split timing of fwd & bwd')
     parser.add_argument('--AccTest', type=bool, default=False, help='num of models being stacked')
+    parser.add_argument('--TensorCore',action=argparse.BooleanOptionalAction, default=False, help='use tensor core or not')
 
     parser.add_argument('--detachNum', type=int, default=0, help='discard grad before this syn')
 
