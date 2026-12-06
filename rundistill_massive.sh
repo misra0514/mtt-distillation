@@ -8,7 +8,7 @@
 # All cases use syn_steps=1; never test syn_steps=20.
 # No checkpoint tests.
 # IPC by dataset: CIFAR10 = 1,10,50,100; Tiny/ImageNet = 1,5,10.
-# Tensor Core sweep: --TensorCore on|off|both (applies to Original and Flex, not Original FWD).
+# Tensor Core sweep: --TensorCore on|off|both (applies to Original, Original FWD and Flex).
 #
 # Examples:
 #   bash rundistill_selective.sh --model vgg --dataset cifar10
@@ -43,9 +43,9 @@ Default:
   --model conv
   --dataset cifar10
   --layout bf (all models; ConvNet selects a file, other models pass --datalayout to unified)
-  --TensorCore off (on: add Python --TensorCore; both: separately test on/off for Original and Flex)
-  --bf-tc-off-only: when layout=both and TensorCore=both, omit BF+TC-on only; keep Original on/off and FF on/off
-  NOTE: Original FWD runs once per IPC, without --TensorCore.
+  --TensorCore off (on: add Python --TensorCore; both: separately test on/off for Original, Original FWD and Flex)
+  --bf-tc-off-only: when layout=both and TensorCore=both, omit BF+TC-on only; keep Original and Original FWD on/off and FF on/off
+  NOTE: Original FWD runs once per IPC per selected TC mode, independent of layout.
   --vfusemax / --no-vfusemax / --skip-max (omit large-K tests; other cases unaffected)
   --max-iter-divisor N (default: 5; max-only iteration = ceil(normal/N); recover estimated full time)
   --K N / --k N  override vfusemax K for selected family/families (N>=1)
@@ -478,7 +478,7 @@ SET_KERNEL_ONLY: --use-barrier, NO --load_all, repeats=${KERNEL_SET_REPEATS}
 GPU_MONITOR: interval_s=${GPU_MONITOR_INTERVAL}, gpu_device=${GPU_MONITOR_DEVICE}, statuses=GPU_CLEAN/GPU_CONTENDED/GPU_UNVERIFIED (sampled, not a guarantee)
 FLEX_ONLY: ${FLEX_ONLY}
 FLEX_MASKS: 1 / 1 1 / 1 0; VFUSE: --v_fuse / --no-v_fuse
-TENSORCORE_SELECTION: ${TENSORCORE_SELECTION} (Original + Flex; tc_on passes --TensorCore, tc_off omits it; FWD once)
+TENSORCORE_SELECTION: ${TENSORCORE_SELECTION} (Original + Original FWD + Flex; tc_on passes --TensorCore, tc_off omits it)
 BF_TC_OFF_ONLY: ${BF_TC_OFF_ONLY} (when 1, skip BF tc_on)
 VFUSEMAX: ${VFUSEMAX}; MAX_ITER_DIVISOR=${MAX_ITER_DIVISOR}; OVERRIDE_K11=${VFUSEMAX_K11:-auto}; OVERRIDE_K10=${VFUSEMAX_K10:-auto}
 RUN_SELECTION: $(if [[ "$FLEX_ONLY" -eq 1 ]]; then echo "Flex only (Original and FWD skipped)"; else echo "Original -> Flex -> Original FWDTEST"; fi)
@@ -794,7 +794,7 @@ run_set() {
     fi
     echo "[VFUSEMAX] ${tag} | K=${fuse_k} | measured_iter=${iteration} | full_iter=${full_iteration} | scale=${iteration_scale} | measured_mean_kernel_s=${mean_metric:-N/A} | estimated_full_kernel_s=${estimated_full_kernel_s:-N/A} | normalized_kernel_s=${normalized_kernel_s:-N/A} | equivalent_iterations=${equivalent_iterations} | equivalent_kernel_s=${equivalent_kernel_s:-N/A} | peak_tensor_mb=${mean_tensor:-N/A} (unscaled)" >> "$log_file"
   fi
-  # Original/Flex encode the TC setting in the case name; FWD baseline is TC-neutral.
+  # Original, Original FWD and Flex encode the TC setting in the case name.
   local tc_csv="baseline"
   if [[ "$case_name" == *_tc_on ]]; then tc_csv="on"; fi
   if [[ "$case_name" == *_tc_off ]]; then tc_csv="off"; fi
@@ -860,11 +860,18 @@ run_original() {
 
 run_original_fwdtest() {
   local log_file="$1" model_label="$2" model_arg="$3" ipc="$4" syn_steps="$5"
-  local iteration="${6:-${ITERATION}}"
+  local iteration="${6:-${ITERATION}}" tc_mode="${7:-off}"
+  local tc_args=()
+  case "$tc_mode" in
+    on) tc_args=(--TensorCore) ;;
+    off) ;;
+    *) echo "[ERROR] unexpected FWD TensorCore mode: ${tc_mode}" >&2; return 2 ;;
+  esac
+  local case_name="original_fwdtest_tc_${tc_mode}"
   local args=( $(common_args "$ipc" "$syn_steps" "$model_arg" "$iteration") )
-  local tag="MODEL=${model_label} | IPC=${ipc} | SYN_STEPS=${syn_steps} | ITERATION=${iteration} | CASE=original_fwdtest"
-  run_cmd "$log_file" "$tag" "$model_label" "$ipc" "$syn_steps" "$iteration" original_fwdtest \
-    python "$ORIGINAL_FWD_FILE" "${args[@]}"
+  local tag="MODEL=${model_label} | IPC=${ipc} | SYN_STEPS=${syn_steps} | ITERATION=${iteration} | CASE=${case_name}"
+  run_cmd "$log_file" "$tag" "$model_label" "$ipc" "$syn_steps" "$iteration" "$case_name" \
+    python "$ORIGINAL_FWD_FILE" "${tc_args[@]}" "${args[@]}"
 }
 
 run_flex_case() {
@@ -956,7 +963,7 @@ run_model_block() {
   local log_file="$1" model_label="$2" model_arg="$3" flex_file="$4"
   shift 4
   local ipc_list=( "$@" )
-  local ipc iteration syn_steps mask vfuse
+  local ipc iteration syn_steps mask vfuse tc_mode
   local tc_modes=(off)
   case "$TENSORCORE_SELECTION" in
     on) tc_modes=(on) ;;
@@ -974,8 +981,8 @@ run_model_block() {
       continue
     fi
     # 2. Flex: apply --layout to ALL models.
-    # Original is TC-specific once per IPC (not per layout); FWD remains once per IPC.
-    local layout actual_flex actual_extra case_prefix tc_mode
+    # Original and FWD are TC-specific once per IPC per TC mode (not per layout).
+    local layout actual_flex actual_extra case_prefix
     local layouts=(bf)
     case "$LAYOUT_SELECTION" in
       ff) layouts=(ff) ;;
@@ -1028,9 +1035,11 @@ run_model_block() {
       fi
     done
     fi
-    # 3. Original forward-only test: syn_steps=1 only.
+    # 3. Original FWD: test TensorCore off/on as selected.
     if selected_case fwd; then
-      run_original_fwdtest "$log_file" "$model_label" "$model_arg" "$ipc" "$SYN_STEPS" "$iteration"
+      for tc_mode in "${tc_modes[@]}"; do
+        run_original_fwdtest "$log_file" "$model_label" "$model_arg" "$ipc" "$SYN_STEPS" "$iteration" "$tc_mode"
+      done
     fi
   done
 }
@@ -1066,11 +1075,12 @@ echo "[INFO] LAYOUT=${LAYOUT_SELECTION} (ConvNet: BF=${CONV_FLEX_FILE}, FF=${CON
 echo "[INFO] VFUSEMAX_K=${VFUSE_K:-auto} FAMILY=${VFUSE_FAMILY}"
 echo "[INFO] VFUSEMAX=${VFUSEMAX} MAX_ITER_DIVISOR=${MAX_ITER_DIVISOR} K11=${VFUSEMAX_K11:-auto} K10=${VFUSEMAX_K10:-auto}"
 echo "[INFO] BF_TC_OFF_ONLY=${BF_TC_OFF_ONLY} (1=skip BF TensorCore-on)"
-echo "[INFO] TENSORCORE=${TENSORCORE_SELECTION} (Original+Flex; off omits --TensorCore; on passes --TensorCore; Original FWD runs once)"
+echo "[INFO] TENSORCORE=${TENSORCORE_SELECTION} (Original+Original FWD+Flex; off omits --TensorCore; on passes --TensorCore)"
 
 for dataset in ${SELECTED_DATASETS}; do
   run_dataset_tests "${dataset}"
 done
 
 for file in "${GROUP_LOGS[@]}"; do write_footer "$file"; done
+
 echo "[DONE] Selected commands finished."
