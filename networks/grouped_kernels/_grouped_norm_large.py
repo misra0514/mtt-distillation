@@ -89,7 +89,8 @@ def _apply(X, GAMMA, BETA, D, OUT, H, V, T, ST, Y, GX,
            M: tl.constexpr, MODE: tl.constexpr, HAS_G: tl.constexpr,
            HAS_BETA: tl.constexpr, HAS_H: tl.constexpr,
            HAS_V: tl.constexpr, HAS_T: tl.constexpr, S: tl.constexpr,
-           VFUSE: tl.constexpr = True):
+           VFUSE: tl.constexpr = True,
+           ADD_DX=None, HAS_ADD_DX: tl.constexpr = False):
     row = tl.program_id(0)
     j = tl.program_id(1)*S+tl.arange(0,S)
     off = row.to(tl.int64)*M+j
@@ -116,7 +117,10 @@ def _apply(X, GAMMA, BETA, D, OUT, H, V, T, ST, Y, GX,
         dz = tl.load(ST+4*ROWS+row)
         pd = d-d0-z*dz
         if MODE == 1:
-            tl.store(Y+off,pd*(gamma*inv),j<M)
+            dx = pd * (gamma * inv)
+            if HAS_ADD_DX:
+                dx += tl.load(ADD_DX + off, j < M, other=0.)
+            tl.store(Y + off, dx, j < M)
         else:
             gx = tl.zeros((S,),tl.float32)
             ggo = tl.zeros((S,),tl.float32)
@@ -142,7 +146,7 @@ def _apply(X, GAMMA, BETA, D, OUT, H, V, T, ST, Y, GX,
 
 
 def _launch(x, weight, bias, d, out, h, v, t, y, gx, pg, pb,
-            b, c, m, eps, mode, vfuse=True):
+            b, c, m, eps, mode, vfuse=True, *, add_dx=None):
     rows = x.shape[0]*c
     if rows >= 2**31:
         raise ValueError('Too many spatial planes for int32 row indexing')
@@ -154,7 +158,8 @@ def _launch(x, weight, bias, d, out, h, v, t, y, gx, pg, pb,
     _apply[(rows,triton.cdiv(m,1024))](x,ptr(weight),ptr(bias),ptr(d),ptr(out),
         ptr(h),ptr(v),ptr(t),st,y,ptr(gx),b,c,rows,m,mode,
         weight is not None,bias is not None,h is not None,v is not None,
-        t is not None,1024,VFUSE=vfuse,num_warps=4)
+        t is not None,1024,VFUSE=vfuse,ADD_DX=add_dx,
+        HAS_ADD_DX=add_dx is not None,num_warps=4)
 
 
 def forward(x, weight, bias, b, c, m, eps):
@@ -163,10 +168,11 @@ def forward(x, weight, bias, b, c, m, eps):
     return y
 
 
-def backward(x, weight, output, grad_output, buffers, b, c, m, eps, vfuse=True):
+def backward(x, weight, output, grad_output, buffers, b, c, m, eps, vfuse=True,
+             *, add_dx=None):
     dx,dg,db,pg,pb = buffers
     _launch(x,weight,None,grad_output,output,None,None,None,dx,None,pg,pb,
-            b,c,m,eps,1,vfuse)
+            b,c,m,eps,1,vfuse,add_dx=add_dx)
 
 
 def double_backward(x, weight, h, v, t, d, out, buffers, b, c, m, eps, vfuse=True):

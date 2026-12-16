@@ -52,10 +52,14 @@ def ConvBlock_bwd2_1(x_conv, x_norm, x_pool, conv_w, norm_w, dx_lin_d1, dx_norm_
     del dx_pool_d1
     if dx_norm_d2 is not None:
         dx_norm_d1 += dx_norm_d2
-    dx_conv_d1, d_conv_weight_d1, d_conv_bias_d1 = conv_bwd(x_conv, conv_w, grad_output=dx_norm_d1, groups=Fuse, layout = layout, use_tc=use_tc)
+    # if( not v_fuse) and ( layout == 'b_f'): # 因为bf没有做vfuse. 当然最好是把累加的代码合并到convbwd里. 
+    #     dx_conv_d1, d_conv_weight_d1, d_conv_bias_d1 = conv_bwd(x_conv, conv_w, grad_output=dx_norm_d1, groups=Fuse, layout = layout, use_tc=use_tc)
+    #     del dx_norm_d1
+    #     if dxconv_d2 is not None:
+    #         dx_conv_d1 += dxconv_d2
+    # else: # ()
+    dx_conv_d1, d_conv_weight_d1, d_conv_bias_d1 = conv_bwd(x_conv, conv_w, grad_output=dx_norm_d1, groups=Fuse, layout = layout, use_tc=use_tc, add_dx=dxconv_d2)
     del dx_norm_d1
-    if dxconv_d2 is not None:
-        dx_conv_d1 += dxconv_d2
     
     return dx_conv_d1, d_conv_weight_d1, d_conv_bias_d1 , d_norm_weight, d_norm_bias
 

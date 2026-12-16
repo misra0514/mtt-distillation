@@ -3,6 +3,8 @@
 conv_bwd(x, weight, grad_output, stride=1, padding=1, dilation=1, groups=1)
 returns grad_x [G,B,C,H,W], grad_weight [G,O,C,R,S], grad_bias [G,O].
 
+An optional add_dx adds a compact [G_add,B,C,H,W] gradient to a
+contiguous group range starting at add_dx_group_start (default 0).
 The v26 providers remain the default. Set tensor_core=True to use the tiled
 Triton providers on NVIDIA SM80+. The default Tensor Core mode is TF32x3;
 precision="tf32" opts into one rounded TF32 product per dot. The new providers
@@ -90,6 +92,62 @@ def _dot_fp32(a, b, acc, PRECISION: tl.constexpr, B_ROUNDED: tl.constexpr = Fals
     return tl.dot(a, b, acc, input_precision=PRECISION)
 
 
+# dX epilogue shared by the direct, fold, and inverse-transform kernels.
+_NO_DX_ADD = (None, 0, 0, 0)
+
+
+def _prepare_dx_add(x, add_dx, start, *, contiguous=True):
+    start = operator.index(start)
+    if add_dx is None:
+        if start != 0:
+            raise ValueError("add_dx_group_start requires add_dx")
+        return None
+    if add_dx.ndim != 5 or add_dx.shape[1:] != x.shape[1:]:
+        raise ValueError("add_dx must have shape [G_add,B,C,H,W] with the same B,C,H,W as x")
+    if add_dx.device != x.device or add_dx.dtype != x.dtype:
+        raise ValueError("add_dx must match the device and dtype of x")
+    end = start + add_dx.shape[0]
+    if not 0 <= start < end <= x.shape[0]:
+        raise ValueError("add_dx must cover a nonempty group range within x")
+    return (add_dx.contiguous() if contiguous else add_dx), start, end
+
+
+def _dx_add_args(dx_add, first, last):
+    """Rebase the compact residual to a launch over DX[first:last]."""
+    if dx_add is None:
+        return _NO_DX_ADD
+    residual, start, end = dx_add
+    lo, hi = max(first, start), min(last, end)
+    if lo >= hi:
+        return _NO_DX_ADD
+    if lo != start:
+        residual = residual[lo - start:]
+    mode = 1 if lo == first and hi == last else 2
+    return residual, lo - first, hi - lo, mode
+
+
+def _add_dx_to_result(result, dx_add):
+    # Torch owns the final write, so apply the add to the selected view.
+    if dx_add is not None:
+        residual, start, end = dx_add
+        result[0][start:end].add_(residual)
+    return result
+
+
+@triton.jit
+def _store_dx(DX, offset, value, valid, group, GROUP_SIZE: tl.constexpr,
+              ADD_DX, ADD_FIRST, ADD_COUNT, ADD_MODE: tl.constexpr):
+    # 0: no residual, 1: all groups in the launch, 2: a partial range.
+    if ADD_MODE == 1:
+        value = value + tl.load(ADD_DX + offset, valid, 0.)
+    elif ADD_MODE == 2:
+        covered = (group >= ADD_FIRST) & (group < ADD_FIRST + ADD_COUNT)
+        residual = tl.load(ADD_DX + (offset - ADD_FIRST * GROUP_SIZE),
+                           valid & covered, 0.)
+        value = tl.where(covered, value + residual, value)
+    tl.store(DX + offset, value, valid)
+
+
 # Width-only Winograd dX
 
 @triton.jit
@@ -156,7 +214,8 @@ def _pack_dy(D, V, O: tl.constexpr, H: tl.constexpr, W: tl.constexpr,
 
 @triton.jit
 def _write_dx(M, DX, C: tl.constexpr, H: tl.constexpr, W: tl.constexpr,
-              TW: tl.constexpr, BLOCK: tl.constexpr):
+              TW: tl.constexpr, BLOCK: tl.constexpr,
+              ADD_DX=None, ADD_FIRST=0, ADD_COUNT=0, ADD_MODE: tl.constexpr=0):
     i = tl.program_id(0)*BLOCK + tl.arange(0, BLOCK)
     g = tl.program_id(1)
     x = 4*(i % TW)
@@ -169,11 +228,15 @@ def _write_dx(M, DX, C: tl.constexpr, H: tl.constexpr, W: tl.constexpr,
     d = tl.load(src+3*step, valid, 0)
     e = tl.load(src+4*step, valid, 0)
     f = tl.load(src+5*step, valid, 0)
-    out = DX + g*C*H*W + (i // TW)*W+x
-    tl.store(out, a+(b+c)+(d+e), valid)
-    tl.store(out+1, (b-c)+2*(d-e), valid & (x+1<W))
-    tl.store(out+2, (b+c)+4*(d+e), valid & (x+2<W))
-    tl.store(out+3, (b-c)+8*(d-e)+f, valid & (x+3<W))
+    out = g*C*H*W + (i // TW)*W+x
+    _store_dx(DX, out, a+(b+c)+(d+e), valid,
+              g, C*H*W, ADD_DX, ADD_FIRST, ADD_COUNT, ADD_MODE)
+    _store_dx(DX, out+1, (b-c)+2*(d-e), valid & (x+1<W),
+              g, C*H*W, ADD_DX, ADD_FIRST, ADD_COUNT, ADD_MODE)
+    _store_dx(DX, out+2, (b+c)+4*(d+e), valid & (x+2<W),
+              g, C*H*W, ADD_DX, ADD_FIRST, ADD_COUNT, ADD_MODE)
+    _store_dx(DX, out+3, (b-c)+8*(d-e)+f, valid & (x+3<W),
+              g, C*H*W, ADD_DX, ADD_FIRST, ADD_COUNT, ADD_MODE)
 
 
 def _width_f4_workspace(dy, dx, max_bytes, group_cap=16):
@@ -204,13 +267,14 @@ def _width_f4_multiply(u, v, m):
     torch.bmm(u.flatten(0, 1).transpose(1, 2), v.flatten(0, 1), out=m.flatten(0, 1))
 
 
-def _width_f4_write_dx(m, dx):
+def _width_f4_write_dx(m, dx, *, add_args=_NO_DX_ADD):
     g, _, c, h, w = dx.shape
     tw = triton.cdiv(w, 4)
-    _write_dx[(triton.cdiv(c*h*tw, 128), g)](m, dx, c, h, w, tw, 128, num_warps=4)
+    _write_dx[(triton.cdiv(c*h*tw, 128), g)](m, dx, c, h, w, tw, 128,
+                                          *add_args, num_warps=4)
 
 
-def _launch_width_f4(dy, wt, dx, buffers):
+def _launch_width_f4(dy, wt, dx, buffers, *, dx_add=None):
     u, v, m = buffers
     cap = u.shape[0]
     for start in range(0, dx.shape[0], cap):
@@ -220,7 +284,7 @@ def _launch_width_f4(dy, wt, dx, buffers):
         _width_f4_pack_weight(wt[sl], ua)
         _width_f4_pack_dy(dy[sl], va)
         _width_f4_multiply(ua, va, ma)
-        _width_f4_write_dx(ma, dx[sl])
+        _width_f4_write_dx(ma, dx[sl], add_args=_dx_add_args(dx_add, start, start + active))
 
 # Torch backward and group-first layout adapters
 
@@ -478,7 +542,8 @@ def _gx_gemm(D,W,Z,B:tl.constexpr,BATCH,
 
 @triton.jit
 def _gx_fold(Z,DX,G:tl.constexpr,B:tl.constexpr,BATCH,
-             C:tl.constexpr,H:tl.constexpr,W:tl.constexpr,BLOCK:tl.constexpr):
+             C:tl.constexpr,H:tl.constexpr,W:tl.constexpr,BLOCK:tl.constexpr,
+             ADD_DX=None, ADD_FIRST=0, ADD_COUNT=0, ADD_MODE: tl.constexpr=0):
     i=tl.program_id(0)*BLOCK+tl.arange(0,BLOCK)
     pos=i%(H*W)
     ci=i//(H*W)%C
@@ -493,7 +558,9 @@ def _gx_fold(Z,DX,G:tl.constexpr,B:tl.constexpr,BATCH,
             offset=((g*C+ci)*9+rr*3+ss)*H*W+py*W+px
             value=tl.load(Z+offset,(i<G*C*H*W)&(py>=0)&(py<H)&(px>=0)&(px<W),0)
             acc+=value
-    tl.store(DX+((g*B+BATCH)*C+ci)*H*W+pos,acc,i<G*C*H*W)
+    out = ((g*B+BATCH)*C+ci)*H*W+pos
+    _store_dx(DX, out, acc, i<G*C*H*W,
+              g, B*C*H*W, ADD_DX, ADD_FIRST, ADD_COUNT, ADD_MODE)
 
 
 @triton.jit
@@ -503,7 +570,8 @@ def _gx_gemm_batch_chunk(D,W,Z,B:tl.constexpr,BSTART,
                          BM:tl.constexpr,BN:tl.constexpr,BK:tl.constexpr,
                          PRECISION:tl.constexpr="ieee", PACKED_D:tl.constexpr=False,
                          DX=None, CENTER_H:tl.constexpr=0, CENTER_W:tl.constexpr=0,
-                         OUTPUT_Q:tl.constexpr=0):
+                         OUTPUT_Q:tl.constexpr=0,
+                         ADD_DX=None, ADD_FIRST=0, ADD_COUNT=0, ADD_MODE: tl.constexpr=0):
     """Z[c,r,s,b,p] = sum_o W[o,c,r,s] * dY[b,o,p].
 
     Unlike ``_gx_gemm``, N contains several whole batches.  Keeping whole
@@ -538,7 +606,8 @@ def _gx_gemm_batch_chunk(D,W,Z,B:tl.constexpr,BSTART,
         pos_y, pos_x = 2 * (pos // OUTPUT_Q), 2 * (pos % OUTPUT_Q)
         dst = ((g * B + batch[None, :]) * C + ci[:, None]) * (CENTER_H * CENTER_W)
         dst += pos_y[None, :] * CENTER_W + pos_x[None, :]
-        tl.store(DX + dst, acc, valid & (tap[:, None] == 4))
+        _store_dx(DX, dst, acc, valid & (tap[:, None] == 4),
+                  g, B*C*CENTER_H*CENTER_W, ADD_DX, ADD_FIRST, ADD_COUNT, ADD_MODE)
     else:
         tl.store(Z+(g*C*9+crs[:,None])*max_n+n[None,:],acc,valid)
 
@@ -548,7 +617,8 @@ def _gx_fold_batch_chunk(Z,DX,B:tl.constexpr,BSTART,
                          ACTIVE_G:tl.constexpr,ACTIVE_B:tl.constexpr,
                          MAX_B:tl.constexpr,
                          C:tl.constexpr,H:tl.constexpr,W:tl.constexpr,
-                         BLOCK:tl.constexpr):
+                         BLOCK:tl.constexpr,
+                         ADD_DX=None, ADD_FIRST=0, ADD_COUNT=0, ADD_MODE: tl.constexpr=0):
     """Fold one complete batch chunk directly to group-first dX."""
     i=tl.program_id(0)*BLOCK+tl.arange(0,BLOCK)
     hw:tl.constexpr=H*W
@@ -563,13 +633,15 @@ def _gx_fold_batch_chunk(Z,DX,B:tl.constexpr,BSTART,
             py=iy+1-rr;px=ix+1-ss
             zoff=((g*C+ci)*9+rr*3+ss)*max_n+local_batch*hw+py*W+px
             acc+=tl.load(Z+zoff,valid&(py>=0)&(py<H)&(px>=0)&(px<W),0.0)
-    tl.store(DX+((g*B+(BSTART+local_batch))*C+ci)*hw+pos,acc,valid)
+    out = ((g*B+(BSTART+local_batch))*C+ci)*hw+pos
+    _store_dx(DX, out, acc, valid, g, B*C*hw, ADD_DX, ADD_FIRST, ADD_COUNT, ADD_MODE)
 
 
 @triton.jit
 def _gx_fold_group_bmm(Z,DX,GROUP,B:tl.constexpr,BSTART,
                        ACTIVE_B:tl.constexpr,C:tl.constexpr,
-                       H:tl.constexpr,W:tl.constexpr,BLOCK:tl.constexpr):
+                       H:tl.constexpr,W:tl.constexpr,BLOCK:tl.constexpr,
+                       ADD_DX=None, ADD_FIRST=0, ADD_COUNT=0, ADD_MODE: tl.constexpr=0):
     """Fold batch-major [B,C*9,H*W] columns for one group."""
     i=tl.program_id(0)*BLOCK+tl.arange(0,BLOCK)
     hw:tl.constexpr=H*W
@@ -583,13 +655,14 @@ def _gx_fold_group_bmm(Z,DX,GROUP,B:tl.constexpr,BSTART,
             zoff=((local_batch*C+ci)*9+rr*3+ss)*hw+py*W+px
             acc+=tl.load(Z+zoff,valid&(py>=0)&(py<H)&(px>=0)&(px<W),0.0)
     out=((GROUP*B+(BSTART+local_batch))*C+ci)*hw+pos
-    tl.store(DX+out,acc,valid)
+    _store_dx(DX, out, acc, valid, GROUP, B*C*hw, ADD_DX, ADD_FIRST, ADD_COUNT, ADD_MODE)
 
 
 @triton.jit
 def _gx_implicit_direct(D,WEIGHT,DX,B:tl.constexpr,C:tl.constexpr,
                         O:tl.constexpr,H:tl.constexpr,WI:tl.constexpr,
-                        BM:tl.constexpr,BN:tl.constexpr,BK:tl.constexpr):
+                        BM:tl.constexpr,BN:tl.constexpr,BK:tl.constexpr,
+                        ADD_DX=None, ADD_FIRST=0, ADD_COUNT=0, ADD_MODE: tl.constexpr=0):
     """Write dX directly: reduce [O,3,3] without materialized columns/fold."""
     tile=tl.program_id(0);g=tl.program_id(1)
     hw:tl.constexpr=H*WI
@@ -615,8 +688,9 @@ def _gx_implicit_direct(D,WEIGHT,DX,B:tl.constexpr,C:tl.constexpr,
             (k[:,None]<O*9)&(n[None,:]<nall)&
             (py>=0)&(py<H)&(px>=0)&(px<WI),0)
         acc=tl.dot(weight,dy,acc,input_precision="ieee")
-    tl.store(DX+((g*B+batch[None,:])*C+ci[:,None])*hw+pos[None,:],acc,
-             (ci[:,None]<C)&(n[None,:]<nall))
+    out = ((g*B+batch[None,:])*C+ci[:,None])*hw+pos[None,:]
+    _store_dx(DX, out, acc, (ci[:,None]<C)&(n[None,:]<nall),
+              g, B*C*hw, ADD_DX, ADD_FIRST, ADD_COUNT, ADD_MODE)
 
 
 @triton.jit
@@ -654,39 +728,42 @@ def _v20_dw_tile(X, D, DW, DB, tile, group, B:tl.constexpr, C:tl.constexpr,
 @triton.jit
 def _v20_direct_grid(X, WEIGHT, D, DX, DW, DB, B:tl.constexpr, C:tl.constexpr,
                      O:tl.constexpr, H:tl.constexpr, W:tl.constexpr,
-                     NX:tl.constexpr):
+                     NX:tl.constexpr,
+                     ADD_DX=None, ADD_FIRST=0, ADD_COUNT=0, ADD_MODE: tl.constexpr=0):
     tile = tl.program_id(0)
     if tile < NX:
-        _gx_implicit_direct(D, WEIGHT, DX, B, C, O, H, W, 16, 32, 32)
+        _gx_implicit_direct(D, WEIGHT, DX, B, C, O, H, W, 16, 32, 32,
+                            ADD_DX, ADD_FIRST, ADD_COUNT, ADD_MODE)
     else:
         _v20_dw_tile(X, D, DW, DB, tile-NX, tl.program_id(1), B, C, O, H, W)
 
 
-def launch_v20_direct(x, weight, d, dx, dw, db, joint=True):
+def launch_v20_direct(x, weight, d, dx, dw, db, joint=True, *, dx_add=None):
     g, b, c, h, w = x.shape
     o = weight.shape[1]
     dx_tiles = triton.cdiv(c, 16) * triton.cdiv(b*h*w, 32) if joint else 0
     dw_tiles = triton.cdiv(o, 32) * triton.cdiv(c*9, 32)
     _v20_direct_grid[(dx_tiles + dw_tiles, g)](
         x, weight, d, dx, dw, db, b, c, o, h, w, dx_tiles,
-        num_warps=4, num_stages=2)
+        *_dx_add_args(dx_add, 0, g), num_warps=4, num_stages=2)
 
 
-def _v20_direct(x, weight, grad_output, stride, padding, dilation, groups, joint):
+def _v20_direct(x, weight, grad_output, stride, padding, dilation, groups, joint, *, dx_add=None):
     g, _, _, o, _, _ = _validate(x, weight, grad_output, stride, padding, dilation, groups)
     with torch.cuda.device(x.device):
         x, weight, d = (t.contiguous() for t in (x, weight, grad_output))
         dx, dw, db = torch.empty_like(x), torch.empty_like(weight), x.new_empty((g,o))
         if not joint:
-            launch_grad_x_implicit(d, weight, dx, 16, 32, 32, 4)
-        launch_v20_direct(x, weight, d, dx, dw, db, joint)
+            launch_grad_x_implicit(d, weight, dx, 16, 32, 32, 4, dx_add=dx_add)
+        launch_v20_direct(x, weight, d, dx, dw, db, joint, dx_add=dx_add)
     return dx, dw, db
 
 
 @triton.jit
 def _rgb_dx_direct3(D, WEIGHT, DX, B:tl.constexpr, O:tl.constexpr,
                     H:tl.constexpr, WI:tl.constexpr,
-                    BLOCK_N:tl.constexpr, BLOCK_K:tl.constexpr):
+                    BLOCK_N:tl.constexpr, BLOCK_K:tl.constexpr,
+                    ADD_DX=None, ADD_FIRST=0, ADD_COUNT=0, ADD_MODE: tl.constexpr=0):
     """C=3 dX without padded channel tiles or a materialized im2col buffer."""
     n=tl.program_id(0)*BLOCK_N+tl.arange(0,BLOCK_N)
     g=tl.program_id(1)
@@ -716,10 +793,10 @@ def _rgb_dx_direct3(D, WEIGHT, DX, B:tl.constexpr, O:tl.constexpr,
             a0+=tl.sum(dy*w0[:,None],axis=0)
             a1+=tl.sum(dy*w1[:,None],axis=0)
             a2+=tl.sum(dy*w2[:,None],axis=0)
-    out=DX+(g*B+batch)*3*hw+pos
-    tl.store(out+0*hw,a0,n<nall)
-    tl.store(out+1*hw,a1,n<nall)
-    tl.store(out+2*hw,a2,n<nall)
+    out=(g*B+batch)*3*hw+pos
+    _store_dx(DX, out, a0, n<nall, g, B*3*hw, ADD_DX, ADD_FIRST, ADD_COUNT, ADD_MODE)
+    _store_dx(DX, out+hw, a1, n<nall, g, B*3*hw, ADD_DX, ADD_FIRST, ADD_COUNT, ADD_MODE)
+    _store_dx(DX, out+2*hw, a2, n<nall, g, B*3*hw, ADD_DX, ADD_FIRST, ADD_COUNT, ADD_MODE)
 
 
 @triton.jit
@@ -782,7 +859,8 @@ def _rgb_dw_db_finish(PDW,PDB,DW,DB,O:tl.constexpr,SPLIT:tl.constexpr,
 def _s2_gx_parity(D,WGT,DX,B:tl.constexpr,C:tl.constexpr,O:tl.constexpr,
                   H:tl.constexpr,WI:tl.constexpr,P:tl.constexpr,Q:tl.constexpr,
                   YPAR:tl.constexpr,XPAR:tl.constexpr,
-                  BM:tl.constexpr,BN:tl.constexpr,BK:tl.constexpr):
+                  BM:tl.constexpr,BN:tl.constexpr,BK:tl.constexpr,
+                  ADD_DX=None, ADD_FIRST=0, ADD_COUNT=0, ADD_MODE: tl.constexpr=0):
     tile=tl.program_id(0);g=tl.program_id(1)
     hh:tl.constexpr=(H-YPAR+1)//2
     ww:tl.constexpr=(WI-XPAR+1)//2
@@ -811,16 +889,17 @@ def _s2_gx_parity(D,WGT,DX,B:tl.constexpr,C:tl.constexpr,O:tl.constexpr,
                             (py[None,:]>=0)&(py[None,:]<P)&
                             (px[None,:]>=0)&(px[None,:]<Q),0.0)
                         acc=tl.dot(weight,dy,acc,input_precision="ieee")
-    tl.store(DX+((g*B+batch[None,:])*C+ci[:,None])*(H*WI)+
-             iy[None,:]*WI+ix[None,:],acc,
-             (ci[:,None]<C)&(n[None,:]<nall))
+    out = ((g*B+batch[None,:])*C+ci[:,None])*(H*WI)+iy[None,:]*WI+ix[None,:]
+    _store_dx(DX, out, acc, (ci[:,None]<C)&(n[None,:]<nall),
+              g, B*C*H*WI, ADD_DX, ADD_FIRST, ADD_COUNT, ADD_MODE)
 
 
 @triton.jit
 def _pw_s2_gx(D,WGT,DX,B:tl.constexpr,C:tl.constexpr,O:tl.constexpr,
               H:tl.constexpr,WI:tl.constexpr,P:tl.constexpr,Q:tl.constexpr,
-              BM:tl.constexpr,BN:tl.constexpr,BK:tl.constexpr):
-    """Compute only sampled dX locations; the launcher zeros the holes."""
+              BM:tl.constexpr,BN:tl.constexpr,BK:tl.constexpr,
+              ADD_DX=None, ADD_FIRST=0, ADD_COUNT=0, ADD_MODE: tl.constexpr=0):
+    """Contract sampled dX locations and optionally add the residual to all pixels."""
     tile=tl.program_id(0);g=tl.program_id(1)
     nall:tl.constexpr=B*P*Q
     nn:tl.constexpr=(nall+BN-1)//BN
@@ -835,9 +914,15 @@ def _pw_s2_gx(D,WGT,DX,B:tl.constexpr,C:tl.constexpr,O:tl.constexpr,
         dy=tl.load(D+((g*B+batch[None,:])*O+oc[:,None])*(P*Q)+pos[None,:],
                    (oc[:,None]<O)&(n[None,:]<nall),0.0)
         acc=tl.dot(weight,dy,acc,input_precision="ieee")
-    tl.store(DX+((g*B+batch[None,:])*C+ci[:,None])*(H*WI)+
-             (py[None,:]*2)*WI+px[None,:]*2,acc,
-             (ci[:,None]<C)&(n[None,:]<nall))
+    out = ((g*B+batch[None,:])*C+ci[:,None])*(H*WI)+2*py[None,:]*WI+2*px[None,:]
+    valid = (ci[:,None]<C)&(n[None,:]<nall)
+    _store_dx(DX, out, acc, valid, g, B*C*H*WI, ADD_DX, ADD_FIRST, ADD_COUNT, ADD_MODE)
+    if ADD_MODE != 0:
+        # With a residual, initialize the unsampled positions here as well.
+        for phase in tl.static_range(1, 4):
+            in_bounds = valid & (2*py[None,:]+phase//2<H) & (2*px[None,:]+phase%2<WI)
+            _store_dx(DX, out+(phase//2)*WI+phase%2, 0., in_bounds,
+                      g, B*C*H*WI, ADD_DX, ADD_FIRST, ADD_COUNT, ADD_MODE)
 
 
 @triton.jit
@@ -989,7 +1074,7 @@ def grad_x_batch_chunk_workspace(x,max_bytes=WORKSPACE_LIMIT_BYTES):
 
 
 def launch_grad_x_batch_chunked(d,weight,dx,workspace,
-                                bm=32,bn=64,bk=16,warps=4,*,precision="ieee"):
+                                bm=32,bn=64,bk=16,warps=4,*,precision="ieee", dx_add=None):
     """Direct dX with one contraction/fold pair per G/B workspace chunk."""
     g,b,o,h,w=d.shape;c=weight.shape[2]
     gc=workspace.shape[0]
@@ -1000,6 +1085,7 @@ def launch_grad_x_batch_chunked(d,weight,dx,workspace,
     for base in range(0,g,gc):
         end=min(g,base+gc);active_g=end-base
         dd,ww,out=d[base:end],weight[base:end],dx[base:end]
+        add_args = _dx_add_args(dx_add, base, end)
         for bstart in range(0,b,max_b):
             active_b=min(max_b,b-bstart)
             active_n=active_b*h*w
@@ -1010,7 +1096,7 @@ def launch_grad_x_batch_chunked(d,weight,dx,workspace,
             count=active_g*active_b*c*h*w
             _gx_fold_batch_chunk[(triton.cdiv(count,128),)](
                 workspace,out,b,bstart,active_g,active_b,max_b,c,h,w,128,
-                num_warps=4)
+                *add_args, num_warps=4)
 
 def launch_gemm_one_batch(d, weight, z, batch):
     g, b, o, h, w = d.shape
@@ -1019,12 +1105,12 @@ def launch_gemm_one_batch(d, weight, z, batch):
     _gx_gemm[grid](d, weight, z, b, batch, c, o, h*w, 32, 64, 16,
                    num_warps=4, num_stages=2)
 
-def launch_fold_one_batch(z, dx, batch):
+def launch_fold_one_batch(z, dx, batch, *, add_args=_NO_DX_ADD):
     g, b, c, h, w = dx.shape
     _gx_fold[(triton.cdiv(g*c*h*w, 128),)](
-        z, dx, g, b, batch, c, h, w, 128, num_warps=4)
+        z, dx, g, b, batch, c, h, w, 128, *add_args, num_warps=4)
 
-def launch_grad_x(d, weight, dx, workspace):
+def launch_grad_x(d, weight, dx, workspace, *, dx_add=None):
     g, b = d.shape[:2]
     chunk = workspace.shape[0]
     if chunk < 1:
@@ -1032,27 +1118,28 @@ def launch_grad_x(d, weight, dx, workspace):
     for base in range(0, g, chunk):
         end = min(g, base + chunk)
         dd, ww, out = d[base:end], weight[base:end], dx[base:end]
+        add_args = _dx_add_args(dx_add, base, end)
         for batch in range(b):
             launch_gemm_one_batch(dd, ww, workspace, batch)
-            launch_fold_one_batch(workspace, out, batch)
+            launch_fold_one_batch(workspace, out, batch, add_args=add_args)
 
 
-def launch_grad_x_implicit(d,weight,dx,bm=32,bn=32,bk=16,warps=4):
+def launch_grad_x_implicit(d,weight,dx,bm=32,bn=32,bk=16,warps=4, *, dx_add=None):
     """One-kernel direct dX; intended for small B*H*W workloads."""
     g,b,o,h,w=d.shape;c=weight.shape[2]
     grid=(triton.cdiv(c,bm)*triton.cdiv(b*h*w,bn),g)
     _gx_implicit_direct[grid](d,weight,dx,b,c,o,h,w,bm,bn,bk,
-                              num_warps=warps,num_stages=2)
+                              *_dx_add_args(dx_add, 0, g), num_warps=warps,num_stages=2)
 
 
-def launch_rgb_grad_x_direct3(d,weight,dx,block_n=16,block_k=16,warps=4):
+def launch_rgb_grad_x_direct3(d,weight,dx,block_n=16,block_k=16,warps=4, *, dx_add=None):
     """Direct C=3 dX, sharing dY across all three input channels."""
     g,b,o,h,w=d.shape
     if weight.shape[2:] != (3,3,3):
         raise ValueError("RGB dX requires weight=[G,O,3,3,3]")
     _rgb_dx_direct3[(triton.cdiv(b*h*w,block_n),g)](
         d,weight,dx,b,o,h,w,block_n,block_k,
-        num_warps=warps,num_stages=2)
+        *_dx_add_args(dx_add, 0, g), num_warps=warps,num_stages=2)
 
 
 def rgb_dw_split_count(x,d,force_split=None,bm=32):
@@ -1098,16 +1185,17 @@ def launch_rgb_grad_weight_bias(x,d,dw,db,force_split=None,bm=32,bk=16):
     return split
 
 
-def launch_grad_x_bmm(d,weight,dx,workspace):
+def launch_grad_x_bmm(d,weight,dx,workspace, *, dx_add=None):
     """Direct dX GEMM through bmm(out=...), followed by the existing fold."""
     g,b,o,h,w=d.shape;c=weight.shape[2];chunk=workspace.shape[0]
     for base in range(0,g,chunk):
         end=min(g,base+chunk);active=end-base
+        add_args = _dx_add_args(dx_add, base, end)
         ww=weight[base:end].reshape(active,o,c*9).transpose(1,2)
         for batch in range(b):
             dd=d[base:end,batch].reshape(active,o,h*w)
             torch.bmm(ww,dd,out=workspace[:active])
-            launch_fold_one_batch(workspace,dx[base:end],batch)
+            launch_fold_one_batch(workspace,dx[base:end],batch,add_args=add_args)
 
 
 def grad_x_group_bmm_workspace(x,max_bytes=WORKSPACE_LIMIT_BYTES):
@@ -1120,7 +1208,7 @@ def grad_x_group_bmm_workspace(x,max_bytes=WORKSPACE_LIMIT_BYTES):
     return x.new_empty((max_b,c*9,h*w))
 
 
-def launch_grad_x_group_bmm(d,weight,dx,workspace):
+def launch_grad_x_group_bmm(d,weight,dx,workspace, *, dx_add=None):
     """One strided-batched GEMM per group/B chunk, then one fused fold.
 
     B is the BMM batch dimension instead of a Python launch loop.  The
@@ -1130,6 +1218,7 @@ def launch_grad_x_group_bmm(d,weight,dx,workspace):
     g,b,o,h,w=d.shape;c=weight.shape[2];max_b=workspace.shape[0]
     if tuple(workspace.shape[1:])!=(c*9,h*w):
         raise ValueError("invalid group-BMM dX workspace")
+    add_args = _dx_add_args(dx_add, 0, g)
     for group in range(g):
         ww=weight[group].reshape(o,c*9).transpose(0,1).unsqueeze(0)
         for bstart in range(0,b,max_b):
@@ -1139,7 +1228,8 @@ def launch_grad_x_group_bmm(d,weight,dx,workspace):
             torch.bmm(aa,dd,out=workspace[:active])
             count=active*c*h*w
             _gx_fold_group_bmm[(triton.cdiv(count,128),)](
-                workspace,dx,group,b,bstart,active,c,h,w,128,num_warps=4)
+                workspace,dx,group,b,bstart,active,c,h,w,128,
+                *add_args,num_warps=4)
 
 def launch_grad_weight_bias_direct(x,d,dw,db,bm=32,bn=32,bk=16,warps=4):
     """Schedule-exposed direct dense 3x3 dW+dB launcher.
@@ -1164,11 +1254,12 @@ def launch_grad_bias(d, db):
     _db_reduce[(o, g)](d, db, b, o, h*w, 1024, num_warps=4)
 
 
-def launch_s2_grad_x_parity(d,weight,dx,bm=32,bn=64,bk=16,warps=4):
+def launch_s2_grad_x_parity(d,weight,dx,bm=32,bn=64,bk=16,warps=4, *, dx_add=None):
     """Four fixed-parity contractions for 3x3/stride2/pad1 dX."""
     g,b,o,p,q=d.shape;_,_,c,h,w=dx.shape
     if tuple(weight.shape)!=(g,o,c,3,3):
         raise ValueError("stride-2 dX requires weight=[G,O,C,3,3]")
+    add_args = _dx_add_args(dx_add, 0, g)
     for yp in range(2):
         hh=(h-yp+1)//2
         for xp in range(2):
@@ -1177,18 +1268,19 @@ def launch_s2_grad_x_parity(d,weight,dx,bm=32,bn=64,bk=16,warps=4):
             grid=(triton.cdiv(c,bm)*triton.cdiv(n,bn),g)
             _s2_gx_parity[grid](
                 d,weight,dx,b,c,o,h,w,p,q,yp,xp,bm,bn,bk,
-                num_warps=warps,num_stages=2)
+                *add_args,num_warps=warps,num_stages=2)
 
 
-def launch_pointwise_s2_grad_x(d,weight,dx,bm=32,bn=64,bk=16,warps=4):
-    """Zero unsampled positions, then contract and scatter sampled dX."""
+def launch_pointwise_s2_grad_x(d,weight,dx,bm=32,bn=64,bk=16,warps=4, *, dx_add=None):
+    """Contract sampled dX, with an optional residual for all input positions."""
     g,b,o,p,q=d.shape;_,_,c,h,w=dx.shape
     if tuple(weight.shape)!=(g,o,c,1,1):
         raise ValueError("pointwise dX requires weight=[G,O,C,1,1]")
-    dx.zero_()
+    if dx_add is None:
+        dx.zero_()
     grid=(triton.cdiv(c,bm)*triton.cdiv(b*p*q,bn),g)
     _pw_s2_gx[grid](d,weight,dx,b,c,o,h,w,p,q,bm,bn,bk,
-                    num_warps=warps,num_stages=2)
+                    *_dx_add_args(dx_add, 0, g), num_warps=warps,num_stages=2)
 
 
 def direct_dw_split_count(x,d,r,s,bm=32,bn=32,force_split=None,
@@ -1678,7 +1770,8 @@ def _wg_f4_dx_gemm(U,V,M,C:tl.constexpr,O:tl.constexpr,NT:tl.constexpr,
 @triton.jit
 def _wg_f4_dx_output(M,DX,START,G:tl.constexpr,B:tl.constexpr,
                      C:tl.constexpr,H:tl.constexpr,W:tl.constexpr,
-                     NT:tl.constexpr,BLOCK:tl.constexpr):
+                     NT:tl.constexpr,BLOCK:tl.constexpr,
+                     ADD_DX=None, ADD_FIRST=0, ADD_COUNT=0, ADD_MODE: tl.constexpr=0):
     """A^T M A; 4x4 tiles do not overlap, so stores need no atomics."""
     i=tl.program_id(0)*BLOCK+tl.arange(0,BLOCK);g=tl.program_id(1)
     ci,n=i//NT,i%NT;t=START+n
@@ -1697,19 +1790,43 @@ def _wg_f4_dx_output(M,DX,START,G:tl.constexpr,B:tl.constexpr,
     t10=m10-m20+2*m30-2*m40;t11=m11-m21+2*m31-2*m41;t12=m12-m22+2*m32-2*m42;t13=m13-m23+2*m33-2*m43;t14=m14-m24+2*m34-2*m44;t15=m15-m25+2*m35-2*m45
     t20=m10+m20+4*m30+4*m40;t21=m11+m21+4*m31+4*m41;t22=m12+m22+4*m32+4*m42;t23=m13+m23+4*m33+4*m43;t24=m14+m24+4*m34+4*m44;t25=m15+m25+4*m35+4*m45
     t30=m10-m20+8*m30-8*m40+m50;t31=m11-m21+8*m31-8*m41+m51;t32=m12-m22+8*m32-8*m42+m52;t33=m13-m23+8*m33-8*m43+m53;t34=m14-m24+8*m34-8*m44+m54;t35=m15-m25+8*m35-8*m45+m55
-    y=ty*4;x=tx*4;dst=DX+((g*B+batch)*C+ci)*H*W+y*W+x
+    y=ty*4;x=tx*4;dst=((g*B+batch)*C+ci)*H*W+y*W+x
     o00=t00+t01+t02+t03+t04;o01=t01-t02+2*t03-2*t04;o02=t01+t02+4*t03+4*t04;o03=t01-t02+8*t03-8*t04+t05
     o10=t10+t11+t12+t13+t14;o11=t11-t12+2*t13-2*t14;o12=t11+t12+4*t13+4*t14;o13=t11-t12+8*t13-8*t14+t15
     o20=t20+t21+t22+t23+t24;o21=t21-t22+2*t23-2*t24;o22=t21+t22+4*t23+4*t24;o23=t21-t22+8*t23-8*t24+t25
     o30=t30+t31+t32+t33+t34;o31=t31-t32+2*t33-2*t34;o32=t31+t32+4*t33+4*t34;o33=t31-t32+8*t33-8*t34+t35
-    tl.store(dst+0*W+0,o00,valid&(y+0<H)&(x+0<W));tl.store(dst+0*W+1,o01,valid&(y+0<H)&(x+1<W))
-    tl.store(dst+0*W+2,o02,valid&(y+0<H)&(x+2<W));tl.store(dst+0*W+3,o03,valid&(y+0<H)&(x+3<W))
-    tl.store(dst+1*W+0,o10,valid&(y+1<H)&(x+0<W));tl.store(dst+1*W+1,o11,valid&(y+1<H)&(x+1<W))
-    tl.store(dst+1*W+2,o12,valid&(y+1<H)&(x+2<W));tl.store(dst+1*W+3,o13,valid&(y+1<H)&(x+3<W))
-    tl.store(dst+2*W+0,o20,valid&(y+2<H)&(x+0<W));tl.store(dst+2*W+1,o21,valid&(y+2<H)&(x+1<W))
-    tl.store(dst+2*W+2,o22,valid&(y+2<H)&(x+2<W));tl.store(dst+2*W+3,o23,valid&(y+2<H)&(x+3<W))
-    tl.store(dst+3*W+0,o30,valid&(y+3<H)&(x+0<W));tl.store(dst+3*W+1,o31,valid&(y+3<H)&(x+1<W))
-    tl.store(dst+3*W+2,o32,valid&(y+3<H)&(x+2<W));tl.store(dst+3*W+3,o33,valid&(y+3<H)&(x+3<W))
+    _store_dx(DX, dst+0*W+0, o00, valid & (y+0<H) & (x+0<W),
+              g, B*C*H*W, ADD_DX, ADD_FIRST, ADD_COUNT, ADD_MODE)
+    _store_dx(DX, dst+0*W+1, o01, valid & (y+0<H) & (x+1<W),
+              g, B*C*H*W, ADD_DX, ADD_FIRST, ADD_COUNT, ADD_MODE)
+    _store_dx(DX, dst+0*W+2, o02, valid & (y+0<H) & (x+2<W),
+              g, B*C*H*W, ADD_DX, ADD_FIRST, ADD_COUNT, ADD_MODE)
+    _store_dx(DX, dst+0*W+3, o03, valid & (y+0<H) & (x+3<W),
+              g, B*C*H*W, ADD_DX, ADD_FIRST, ADD_COUNT, ADD_MODE)
+    _store_dx(DX, dst+1*W+0, o10, valid & (y+1<H) & (x+0<W),
+              g, B*C*H*W, ADD_DX, ADD_FIRST, ADD_COUNT, ADD_MODE)
+    _store_dx(DX, dst+1*W+1, o11, valid & (y+1<H) & (x+1<W),
+              g, B*C*H*W, ADD_DX, ADD_FIRST, ADD_COUNT, ADD_MODE)
+    _store_dx(DX, dst+1*W+2, o12, valid & (y+1<H) & (x+2<W),
+              g, B*C*H*W, ADD_DX, ADD_FIRST, ADD_COUNT, ADD_MODE)
+    _store_dx(DX, dst+1*W+3, o13, valid & (y+1<H) & (x+3<W),
+              g, B*C*H*W, ADD_DX, ADD_FIRST, ADD_COUNT, ADD_MODE)
+    _store_dx(DX, dst+2*W+0, o20, valid & (y+2<H) & (x+0<W),
+              g, B*C*H*W, ADD_DX, ADD_FIRST, ADD_COUNT, ADD_MODE)
+    _store_dx(DX, dst+2*W+1, o21, valid & (y+2<H) & (x+1<W),
+              g, B*C*H*W, ADD_DX, ADD_FIRST, ADD_COUNT, ADD_MODE)
+    _store_dx(DX, dst+2*W+2, o22, valid & (y+2<H) & (x+2<W),
+              g, B*C*H*W, ADD_DX, ADD_FIRST, ADD_COUNT, ADD_MODE)
+    _store_dx(DX, dst+2*W+3, o23, valid & (y+2<H) & (x+3<W),
+              g, B*C*H*W, ADD_DX, ADD_FIRST, ADD_COUNT, ADD_MODE)
+    _store_dx(DX, dst+3*W+0, o30, valid & (y+3<H) & (x+0<W),
+              g, B*C*H*W, ADD_DX, ADD_FIRST, ADD_COUNT, ADD_MODE)
+    _store_dx(DX, dst+3*W+1, o31, valid & (y+3<H) & (x+1<W),
+              g, B*C*H*W, ADD_DX, ADD_FIRST, ADD_COUNT, ADD_MODE)
+    _store_dx(DX, dst+3*W+2, o32, valid & (y+3<H) & (x+2<W),
+              g, B*C*H*W, ADD_DX, ADD_FIRST, ADD_COUNT, ADD_MODE)
+    _store_dx(DX, dst+3*W+3, o33, valid & (y+3<H) & (x+3<W),
+              g, B*C*H*W, ADD_DX, ADD_FIRST, ADD_COUNT, ADD_MODE)
 
 
 @triton.jit
@@ -2117,10 +2234,10 @@ def launch_f4_dx_gemm_bmm(u,v,m,active_groups,c=None,o=None):
     torch.bmm(aa,bb,out=out)
 
 
-def launch_f4_dx_output(m,dx,start=0):
+def launch_f4_dx_output(m,dx,start=0, *, add_args=_NO_DX_ADD):
     g,b,c,h,w=dx.shape;nt=m.shape[-1]
     _wg_f4_dx_output[(triton.cdiv(c*nt,64),g)](
-        m,dx,start,g,b,c,h,w,nt,64,num_warps=4)
+        m,dx,start,g,b,c,h,w,nt,64,*add_args,num_warps=4)
 
 
 def launch_f4_gemm(v,e,u,active_groups,add=False):
@@ -2194,19 +2311,21 @@ def launch_grad_weight_bias_f4(x,d,dw,db,workspace,gemm=None):
     launch_grad_bias(d,db)
 
 
-def launch_grad_x_f4(d,weight,dx,workspace):
+def launch_grad_x_f4(d,weight,dx,workspace, *, dx_add=None):
     v,m,u=workspace;g,b,o,h,w=d.shape;c=weight.shape[2]
     total=b*((h+3)//4)*((w+3)//4);gc,tc=v.shape[0],v.shape[-1]
     for base in range(0,g,gc):
         end=min(g,base+gc);dd,ww,out=d[base:end],weight[base:end],dx[base:end]
+        add_args = _dx_add_args(dx_add, base, end)
         launch_f4_pack_weight_dx(ww,u)
         for start in range(0,total,tc):
             launch_f4_pack_x(dd,v,start)
             launch_f4_dx_gemm(u,v,m,end-base,c,o)
-            launch_f4_dx_output(m,out,start)
+            launch_f4_dx_output(m,out,start,add_args=add_args)
 
 
-def launch_joint_f4(x,weight,d,dx,dw,db,workspace,dx_gemm=None,dw_gemm=None,*,compact_tail=False):
+def launch_joint_f4(x,weight,d,dx,dw,db,workspace,dx_gemm=None,dw_gemm=None,*,compact_tail=False,
+                    dx_add=None):
     e,shared,mid,uw,du=workspace
     g,b,c,h,w=x.shape;o=d.shape[2]
     total=b*((h+3)//4)*((w+3)//4);gc,tc=e.shape[0],e.shape[-1]
@@ -2223,6 +2342,7 @@ def launch_joint_f4(x,weight,d,dx,dw,db,workspace,dx_gemm=None,dw_gemm=None,*,co
         end=min(g,base+gc);active=end-base
         xx,ww,dd=x[base:end],weight[base:end],d[base:end]
         outx,outw=dx[base:end],dw[base:end]
+        add_args = _dx_add_args(dx_add, base, end)
         launch_f4_pack_weight_dx(ww,uw)
         for start in range(0,total,tc):
             chunk_e, chunk_shared, chunk_mid = tail if total - start < tc else full
@@ -2232,7 +2352,7 @@ def launch_joint_f4(x,weight,d,dx,dw,db,workspace,dx_gemm=None,dw_gemm=None,*,co
                 launch_f4_dx_gemm(uw,chunk_shared,chunk_mid,active,c,o)
             else:
                 dx_gemm(uw,chunk_shared,chunk_mid,active,c,o)
-            launch_f4_dx_output(chunk_mid,outx,start)
+            launch_f4_dx_output(chunk_mid,outx,start,add_args=add_args)
             # dV is dead after output transform; overwrite its backing buffer
             # with B^T X B before the weight-gradient GEMM.
             launch_f4_pack_x(xx,chunk_shared,start)
@@ -2245,21 +2365,21 @@ def launch_joint_f4(x,weight,d,dx,dw,db,workspace,dx_gemm=None,dw_gemm=None,*,co
 
 
 def _run(x,weight,grad_output,stride,padding,dilation,groups,gemm=None,
-         old_dw=False,f4=False,f4_dx=False,joint=False):
+         old_dw=False,f4=False,f4_dx=False,joint=False, *, dx_add=None):
     g,_,_,o,_,_ = _validate(x,weight,grad_output,stride,padding,dilation,groups)
     with torch.cuda.device(x.device):
         x,weight,d = (t.contiguous() for t in (x,weight,grad_output))
         dx,dw,db = torch.empty_like(x),torch.empty_like(weight),x.new_empty((g,o))
         if joint:
             work=joint_f4_workspace(x,d)
-            launch_joint_f4(x,weight,d,dx,dw,db,work,dw_gemm=gemm)
+            launch_joint_f4(x,weight,d,dx,dw,db,work,dw_gemm=gemm, dx_add=dx_add)
             return dx,dw,db
         if f4_dx:
             gx_work=f4_dx_workspace(x,d)
-            launch_grad_x_f4(d,weight,dx,gx_work)
+            launch_grad_x_f4(d,weight,dx,gx_work, dx_add=dx_add)
         else:
             gx_work = grad_x_workspace(d,dx)
-            launch_grad_x(d,weight,dx,gx_work)
+            launch_grad_x(d,weight,dx,gx_work, dx_add=dx_add)
         del gx_work
         if old_dw:
             launch_grad_weight_bias_v5(x,d,dw,db)
@@ -2483,7 +2603,7 @@ def launch_v22_weight_bias(x, d, dw, db, workspace):
     launch_grad_bias(d, db)
 
 
-def _run_v21(x, weight, d, stride, padding, dilation, groups, algorithm, dx_schedule=None):
+def _run_v21(x, weight, d, stride, padding, dilation, groups, algorithm, dx_schedule=None, *, dx_add=None):
     g, _, _, o, _, _ = _validate(x, weight, d, stride, padding, dilation, groups)
     tile = v21_tile_size(x)
     if algorithm == "v23_f4_bmm_dw" and tile != 4:
@@ -2494,7 +2614,8 @@ def _run_v21(x, weight, d, stride, padding, dilation, groups, algorithm, dx_sche
         dw = torch.empty_like(weight)
         db = x.new_empty((g, o))
         if dx_schedule == "width_f4":
-            _launch_width_f4(d, weight, dx, _width_f4_workspace(d, dx, WORKSPACE_LIMIT_BYTES))
+            _launch_width_f4(d, weight, dx, _width_f4_workspace(d, dx, WORKSPACE_LIMIT_BYTES),
+                dx_add=dx_add)
         else:
             if dx_schedule == "stream4":
                 # Allocate only four groups of columns. The producer and fold
@@ -2503,7 +2624,7 @@ def _run_v21(x, weight, d, stride, padding, dilation, groups, algorithm, dx_sche
             else:
                 cols = grad_x_workspace(d, dx)
             dx_fn = launch_grad_x if algorithm == "v21_fused_dw" else launch_grad_x_bmm
-            dx_fn(d, weight, dx, cols)
+            dx_fn(d, weight, dx, cols, dx_add=dx_add)
             del cols
         if algorithm == "v22_row_dw":
             work = v22_dw_workspace(x, d)
@@ -2523,7 +2644,7 @@ def _run_v21(x, weight, d, stride, padding, dilation, groups, algorithm, dx_sche
 
 def _run_joint_variant(x,weight,grad_output,stride,padding,dilation,groups,
                        max_bytes=WORKSPACE_LIMIT_BYTES,packed_groups=None,
-                       dx_bmm=False,balanced=False,compact_tail=False):
+                       dx_bmm=False,balanced=False,compact_tail=False, *, dx_add=None):
     """Joint F4 runner with a flat allocation and optional compact tail."""
     g,_,_,o,_,_=_validate(
         x,weight,grad_output,stride,padding,dilation,groups)
@@ -2535,46 +2656,46 @@ def _run_joint_variant(x,weight,grad_output,stride,padding,dilation,groups,
         launch_joint_f4(
             x,weight,d,dx,dw,db,work,
             dx_gemm=launch_f4_dx_gemm_bmm if dx_bmm else None,
-            dw_gemm=launch_f4_gemm_bmm,compact_tail=compact_tail)
+            dw_gemm=launch_f4_gemm_bmm,compact_tail=compact_tail, dx_add=dx_add)
     return dx,dw,db
 
 
 def _run_small_direct(x,weight,grad_output,stride,padding,dilation,groups,
                       dx_kind="implicit32",workspace=None,
-                      dw_schedule=(32,32,16,4)):
+                      dw_schedule=(32,32,16,4), *, dx_add=None):
     """Two-launch direct path, or three launches for the bmm+fold ablation."""
     g,_,_,o,_,_=_validate(x,weight,grad_output,stride,padding,dilation,groups)
     with torch.cuda.device(x.device):
         x,weight,d=(t.contiguous() for t in (x,weight,grad_output))
         dx,dw,db=torch.empty_like(x),torch.empty_like(weight),x.new_empty((g,o))
         if dx_kind=="implicit16":
-            launch_grad_x_implicit(d,weight,dx,16,32,16,4)
+            launch_grad_x_implicit(d,weight,dx,16,32,16,4, dx_add=dx_add)
         elif dx_kind=="implicit16sq":
-            launch_grad_x_implicit(d,weight,dx,16,16,16,4)
+            launch_grad_x_implicit(d,weight,dx,16,16,16,4, dx_add=dx_add)
         elif dx_kind=="implicit32":
-            launch_grad_x_implicit(d,weight,dx,32,32,16,4)
+            launch_grad_x_implicit(d,weight,dx,32,32,16,4, dx_add=dx_add)
         elif dx_kind=="implicit64":
-            launch_grad_x_implicit(d,weight,dx,32,64,16,4)
+            launch_grad_x_implicit(d,weight,dx,32,64,16,4, dx_add=dx_add)
         elif dx_kind=="implicit_bk32":
-            launch_grad_x_implicit(d,weight,dx,32,32,32,4)
+            launch_grad_x_implicit(d,weight,dx,32,32,32,4, dx_add=dx_add)
         elif dx_kind=="implicit16_bk32":
-            launch_grad_x_implicit(d,weight,dx,16,32,32,4)
+            launch_grad_x_implicit(d,weight,dx,16,32,32,4, dx_add=dx_add)
         elif dx_kind=="implicit16x64":
-            launch_grad_x_implicit(d,weight,dx,16,64,16,4)
+            launch_grad_x_implicit(d,weight,dx,16,64,16,4, dx_add=dx_add)
         elif dx_kind=="implicit16x64_bk32":
-            launch_grad_x_implicit(d,weight,dx,16,64,32,4)
+            launch_grad_x_implicit(d,weight,dx,16,64,32,4, dx_add=dx_add)
         elif dx_kind=="chunk32":
             if workspace is None:workspace=grad_x_batch_chunk_workspace(x)
-            launch_grad_x_batch_chunked(d,weight,dx,workspace,32,64,16,4)
+            launch_grad_x_batch_chunked(d,weight,dx,workspace,32,64,16,4, dx_add=dx_add)
         elif dx_kind=="chunk16":
             if workspace is None:workspace=grad_x_batch_chunk_workspace(x)
-            launch_grad_x_batch_chunked(d,weight,dx,workspace,16,64,16,4)
+            launch_grad_x_batch_chunked(d,weight,dx,workspace,16,64,16,4, dx_add=dx_add)
         elif dx_kind=="bmm":
             if workspace is None:workspace=grad_x_workspace(d,dx)
-            launch_grad_x_bmm(d,weight,dx,workspace)
+            launch_grad_x_bmm(d,weight,dx,workspace, dx_add=dx_add)
         elif dx_kind=="group_bmm":
             if workspace is None:workspace=grad_x_group_bmm_workspace(x)
-            launch_grad_x_group_bmm(d,weight,dx,workspace)
+            launch_grad_x_group_bmm(d,weight,dx,workspace, dx_add=dx_add)
         else:
             raise ValueError("unknown small direct dX schedule")
         launch_grad_weight_bias_direct(x,d,dw,db,*dw_schedule)
@@ -2582,7 +2703,7 @@ def _run_small_direct(x,weight,grad_output,stride,padding,dilation,groups,
 
 
 def _run_rgb(x,weight,grad_output,stride,padding,dilation,groups,
-             dx_kind="direct3_16",force_split=None):
+             dx_kind="direct3_16",force_split=None, *, dx_add=None):
     """Specialized ConvNet RGB-input path with compact C=3 computation."""
     g,_,c,o,_,_=_validate(x,weight,grad_output,stride,padding,dilation,groups)
     if c!=3:
@@ -2591,14 +2712,14 @@ def _run_rgb(x,weight,grad_output,stride,padding,dilation,groups,
         x,weight,d=(t.contiguous() for t in (x,weight,grad_output))
         dx,dw,db=torch.empty_like(x),torch.empty_like(weight),x.new_empty((g,o))
         if dx_kind=="direct3_16":
-            launch_rgb_grad_x_direct3(d,weight,dx,16,16,4)
+            launch_rgb_grad_x_direct3(d,weight,dx,16,16,4, dx_add=dx_add)
         elif dx_kind=="direct3_32":
-            launch_rgb_grad_x_direct3(d,weight,dx,32,16,4)
+            launch_rgb_grad_x_direct3(d,weight,dx,32,16,4, dx_add=dx_add)
         elif dx_kind=="implicit16sq":
-            launch_grad_x_implicit(d,weight,dx,16,16,16,4)
+            launch_grad_x_implicit(d,weight,dx,16,16,16,4, dx_add=dx_add)
         elif dx_kind=="bmm":
             workspace=grad_x_workspace(d,dx)
-            launch_grad_x_bmm(d,weight,dx,workspace)
+            launch_grad_x_bmm(d,weight,dx,workspace, dx_add=dx_add)
         else:
             raise ValueError("unknown v13 RGB dX schedule")
         launch_rgb_grad_weight_bias(x,d,dw,db,force_split)
@@ -2606,7 +2727,7 @@ def _run_rgb(x,weight,grad_output,stride,padding,dilation,groups,
 
 
 def _run_v17_rgb_direct(x,weight,grad_output,stride,padding,dilation,groups,
-                        block_n=64,block_k=32,dw_bm=32):
+                        block_n=64,block_k=32,dw_bm=32, *, dx_add=None):
     """No-workspace RGB probe for the launch/allocator-bound Conv3 points."""
     g,_,c,o,_,_=_validate(x,weight,grad_output,stride,padding,dilation,groups)
     if c!=3:
@@ -2615,13 +2736,13 @@ def _run_v17_rgb_direct(x,weight,grad_output,stride,padding,dilation,groups,
         x,weight,d=(t.contiguous() for t in (x,weight,grad_output))
         dx,dw,db=torch.empty_like(x),torch.empty_like(weight),x.new_empty((g,o))
         launch_rgb_grad_x_direct3(
-            d,weight,dx,block_n,block_k,8 if block_n>=128 else 4)
+            d,weight,dx,block_n,block_k,8 if block_n>=128 else 4, dx_add=dx_add)
         launch_rgb_grad_weight_bias(x,d,dw,db,None,dw_bm,32)
     return dx,dw,db
 
 
 def _run_v14_rgb(x,weight,grad_output,stride,padding,dilation,groups,
-                 dw_kind="compact32",force_split=None,bk=16,*,group_bmm_dx=False):
+                 dw_kind="compact32",force_split=None,bk=16,*,group_bmm_dx=False, dx_add=None):
     """Batch-chunked dX plus one of the experimental RGB dW families."""
     g,b,c,o,_,_=_validate(x,weight,grad_output,stride,padding,dilation,groups)
     if c!=3:
@@ -2631,13 +2752,13 @@ def _run_v14_rgb(x,weight,grad_output,stride,padding,dilation,groups,
         dx,dw,db=torch.empty_like(x),torch.empty_like(weight),x.new_empty((g,o))
         if group_bmm_dx and b == 1:
             gx_work=grad_x_workspace(d,dx)
-            launch_grad_x_bmm(d,weight,dx,gx_work)
+            launch_grad_x_bmm(d,weight,dx,gx_work, dx_add=dx_add)
         elif group_bmm_dx:
             gx_work=grad_x_group_bmm_workspace(x)
-            launch_grad_x_group_bmm(d,weight,dx,gx_work)
+            launch_grad_x_group_bmm(d,weight,dx,gx_work, dx_add=dx_add)
         else:
             gx_work=grad_x_batch_chunk_workspace(x)
-            launch_grad_x_batch_chunked(d,weight,dx,gx_work)
+            launch_grad_x_batch_chunked(d,weight,dx,gx_work, dx_add=dx_add)
         del gx_work
         if dw_kind=="compact32":
             launch_rgb_grad_weight_bias(x,d,dw,db,force_split,bm=32,bk=bk)
@@ -2654,7 +2775,7 @@ def _run_v14_rgb(x,weight,grad_output,stride,padding,dilation,groups,
 
 def _run_resnet_s2(x,weight,grad_output,stride,padding,dilation,groups,
                    dx_bm=32,dx_bn=64,dw_bm=64,dw_bn=32,dw_bk=16,
-                   force_split=None):
+                   force_split=None, *, dx_add=None):
     """Direct native-layout first backward for ResNet downsampling layers."""
     g,b,c,o,h,w,p,q,r,s=_validate_general(
         x,weight,grad_output,stride,padding,dilation,groups)
@@ -2668,10 +2789,10 @@ def _run_resnet_s2(x,weight,grad_output,stride,padding,dilation,groups,
         dx,dw,db=torch.empty_like(x),torch.empty_like(weight),x.new_empty((g,o))
         if r==3:
             launch_s2_grad_x_parity(
-                d,weight,dx,dx_bm,dx_bn,16,4 if dx_bm==32 else 8)
+                d,weight,dx,dx_bm,dx_bn,16,4 if dx_bm==32 else 8, dx_add=dx_add)
         else:
             launch_pointwise_s2_grad_x(
-                d,weight,dx,dx_bm,dx_bn,16,4 if dx_bm==32 else 8)
+                d,weight,dx,dx_bm,dx_bn,16,4 if dx_bm==32 else 8, dx_add=dx_add)
         launch_direct_grad_weight(
             x,d,dw,force_split,dw_bm,dw_bn,dw_bk)
         launch_grad_bias(d,db)
@@ -2679,10 +2800,10 @@ def _run_resnet_s2(x,weight,grad_output,stride,padding,dilation,groups,
 
 
 def conv_bwd_v11_joint_bmm(x,weight,grad_output,stride=1,padding=1,
-                           dilation=1,groups=1):
+                           dilation=1,groups=1, *, dx_add=None):
     """v11: joint F(4,3), Triton dX and native-layout batched-GEMM dW."""
     return _run(x,weight,grad_output,stride,padding,dilation,groups,
-                gemm=launch_f4_gemm_bmm,joint=True)
+                gemm=launch_f4_gemm_bmm,joint=True, dx_add=dx_add)
 
 
 def conv_bwd_v13_rgb(x,weight,grad_output,stride=1,padding=1,dilation=1,groups=1):
@@ -2694,14 +2815,14 @@ def conv_bwd_v13_rgb32(x,weight,grad_output,stride=1,padding=1,dilation=1,groups
     return _run_rgb(x,weight,grad_output,stride,padding,dilation,groups,"direct3_32")
 
 
-def conv_bwd_v13_rgb_implicit(x,weight,grad_output,stride=1,padding=1,dilation=1,groups=1):
+def conv_bwd_v13_rgb_implicit(x,weight,grad_output,stride=1,padding=1,dilation=1,groups=1, *, dx_add=None):
     """Ablation: padded implicit dX with the same compact RGB dW/dB."""
-    return _run_rgb(x,weight,grad_output,stride,padding,dilation,groups,"implicit16sq")
+    return _run_rgb(x,weight,grad_output,stride,padding,dilation,groups,"implicit16sq", dx_add=dx_add)
 
 
-def conv_bwd_v13_rgb_bmm(x,weight,grad_output,stride=1,padding=1,dilation=1,groups=1):
+def conv_bwd_v13_rgb_bmm(x,weight,grad_output,stride=1,padding=1,dilation=1,groups=1, *, dx_add=None):
     """Ablation: bmm+fold dX with the same compact RGB dW/dB."""
-    return _run_rgb(x,weight,grad_output,stride,padding,dilation,groups,"bmm")
+    return _run_rgb(x,weight,grad_output,stride,padding,dilation,groups,"bmm", dx_add=dx_add)
 
 
 def conv_bwd_v13_rgb_nosplit(x,weight,grad_output,stride=1,padding=1,dilation=1,groups=1):
@@ -2711,17 +2832,17 @@ def conv_bwd_v13_rgb_nosplit(x,weight,grad_output,stride=1,padding=1,dilation=1,
 
 
 def conv_bwd_v14_rgb_chunk32(x,weight,grad_output,stride=1,padding=1,
-                             dilation=1,groups=1):
+                             dilation=1,groups=1, *, dx_add=None):
     """v14 candidate: batch-chunked dX plus BM=32 compact RGB dW/dB."""
     return _run_v14_rgb(x,weight,grad_output,stride,padding,dilation,groups,
-                        "compact32")
+                        "compact32", dx_add=dx_add)
 
 
 def conv_bwd_v14_rgb_chunk64(x,weight,grad_output,stride=1,padding=1,
-                             dilation=1,groups=1):
+                             dilation=1,groups=1, *, dx_add=None):
     """v14 candidate: batch-chunked dX plus BM=64 compact RGB dW/dB."""
     return _run_v14_rgb(x,weight,grad_output,stride,padding,dilation,groups,
-                        "compact64")
+                        "compact64", dx_add=dx_add)
 
 
 def conv_bwd_v14_rgb_chunk_f4(x,weight,grad_output,stride=1,padding=1,
@@ -2745,42 +2866,42 @@ def conv_bwd_v15_rgb64_half_split(x,weight,grad_output,stride=1,padding=1,
 
 
 def conv_bwd_v15_rgb64_double_split(x,weight,grad_output,stride=1,padding=1,
-                                    dilation=1,groups=1):
+                                    dilation=1,groups=1, *, dx_add=None):
     """Ablation: BM64 with twice the v14 split count, capped at 64."""
     split=_scaled_rgb_split(x,grad_output,64,2)
     return _run_v14_rgb(x,weight,grad_output,stride,padding,dilation,groups,
-                        "compact64",split,16)
+                        "compact64",split,16, dx_add=dx_add)
 
 
 def conv_bwd_v15_rgb64_bk32(x,weight,grad_output,stride=1,padding=1,
-                            dilation=1,groups=1):
+                            dilation=1,groups=1, *, dx_add=None):
     """Ablation: BM64 with a wider reduction tile."""
     return _run_v14_rgb(x,weight,grad_output,stride,padding,dilation,groups,
-                        "compact64",None,32)
+                        "compact64",None,32, dx_add=dx_add)
 
 
 def conv_bwd_v15_rgb32_bk32(x,weight,grad_output,stride=1,padding=1,
-                            dilation=1,groups=1):
+                            dilation=1,groups=1, *, dx_add=None):
     """Ablation: BM32 with a wider reduction tile."""
     return _run_v14_rgb(x,weight,grad_output,stride,padding,dilation,groups,
-                        "compact32",None,32)
+                        "compact32",None,32, dx_add=dx_add)
 
 
 def conv_bwd_v17_rgb64k32(x,weight,grad_output,stride=1,padding=1,
-                          dilation=1,groups=1):
+                          dilation=1,groups=1, *, dx_add=None):
     """RGB small-work probe: 64 positions, 32 output channels per step."""
     return _run_v17_rgb_direct(
-        x,weight,grad_output,stride,padding,dilation,groups,64,32,32)
+        x,weight,grad_output,stride,padding,dilation,groups,64,32,32, dx_add=dx_add)
 
 
 def conv_bwd_v17_rgb128k32(x,weight,grad_output,stride=1,padding=1,
-                           dilation=1,groups=1):
+                           dilation=1,groups=1, *, dx_add=None):
     """RGB small-work probe with a wider spatial tile and BM64 dW."""
     return _run_v17_rgb_direct(
-        x,weight,grad_output,stride,padding,dilation,groups,128,32,64)
+        x,weight,grad_output,stride,padding,dilation,groups,128,32,64, dx_add=dx_add)
 
 
-def _conv_bwd_v26_rgb_bmm(x,weight,grad_output,stride,padding,dilation,groups):
+def _conv_bwd_v26_rgb_bmm(x,weight,grad_output,stride,padding,dilation,groups, *, dx_add=None):
     g,b,_,h,w=x.shape
     o=grad_output.shape[2]
     current = _select_algorithm_metadata(g,b,3,o,h,w,h,w,3,3,(1,1),(1,1),(1,1))
@@ -2790,15 +2911,15 @@ def _conv_bwd_v26_rgb_bmm(x,weight,grad_output,stride,padding,dilation,groups):
     bk = 32 if current in ("v17_rgb64k32", "v15_rgb32_bk32", "v15_rgb64_bk32") else 16
     split = _scaled_rgb_split(x,grad_output,bm,2) if current == "v15_rgb64_double" else None
     return _run_v14_rgb(x,weight,grad_output,stride,padding,dilation,groups,
-                        f"compact{bm}",split,bk,group_bmm_dx=True)
+                        f"compact{bm}",split,bk,group_bmm_dx=True, dx_add=dx_add)
 
 
 def conv_bwd_v17_direct16_bk32(x,weight,grad_output,stride=1,padding=1,
-                               dilation=1,groups=1):
+                               dilation=1,groups=1, *, dx_add=None):
     """Dense small-work probe: preserve BM16 and halve the dX K loops."""
     return _run_small_direct(
         x,weight,grad_output,stride,padding,dilation,groups,
-        "implicit16_bk32",dw_schedule=(32,32,32,4))
+        "implicit16_bk32",dw_schedule=(32,32,32,4), dx_add=dx_add)
 
 
 def conv_bwd_v17_direct16x64(x,weight,grad_output,stride=1,padding=1,
@@ -2818,19 +2939,19 @@ def conv_bwd_v17_direct16x64_bk32(x,weight,grad_output,stride=1,padding=1,
 
 
 def conv_bwd_v17_chunk32(x,weight,grad_output,stride=1,padding=1,
-                         dilation=1,groups=1):
+                         dilation=1,groups=1, *, dx_add=None):
     """Dense probe: whole-batch chunked dX plus the proven direct dW."""
     return _run_small_direct(
         x,weight,grad_output,stride,padding,dilation,groups,
-        "chunk32",dw_schedule=(32,32,16,4))
+        "chunk32",dw_schedule=(32,32,16,4), dx_add=dx_add)
 
 
 def conv_bwd_v17_chunk16_bk32(x,weight,grad_output,stride=1,padding=1,
-                              dilation=1,groups=1):
+                              dilation=1,groups=1, *, dx_add=None):
     """Dense chunked dX with more M occupancy and a BK32 dW reduction."""
     return _run_small_direct(
         x,weight,grad_output,stride,padding,dilation,groups,
-        "chunk16",dw_schedule=(32,32,32,4))
+        "chunk16",dw_schedule=(32,32,32,4), dx_add=dx_add)
 
 
 def conv_bwd_v17_separate_bmm(x,weight,grad_output,stride=1,padding=1,
@@ -2841,19 +2962,19 @@ def conv_bwd_v17_separate_bmm(x,weight,grad_output,stride=1,padding=1,
 
 
 def conv_bwd_v18_joint_flat128(x,weight,grad_output,stride=1,padding=1,
-                               dilation=1,groups=1):
+                               dilation=1,groups=1, *, dx_add=None):
     """Measured v11 math with a single 128-MiB workspace allocation."""
     return _run_joint_variant(
         x,weight,grad_output,stride,padding,dilation,groups,
-        max_bytes=128*1024**2)
+        max_bytes=128*1024**2, dx_add=dx_add)
 
 
 def conv_bwd_v18_joint_flat128_allg(x,weight,grad_output,stride=1,padding=1,
-                                    dilation=1,groups=1):
+                                    dilation=1,groups=1, *, dx_add=None):
     """Use the same 128-MiB budget but process all G groups concurrently."""
     return _run_joint_variant(
         x,weight,grad_output,stride,padding,dilation,groups,
-        max_bytes=128*1024**2,packed_groups=x.shape[0])
+        max_bytes=128*1024**2,packed_groups=x.shape[0], dx_add=dx_add)
 
 
 def conv_bwd_v18_joint_flat256(x,weight,grad_output,stride=1,padding=1,
@@ -2881,11 +3002,11 @@ def conv_bwd_v18_joint_dxbmm128(x,weight,grad_output,stride=1,padding=1,
 
 
 def conv_bwd_v19_group_bmm_dx_bk32(x,weight,grad_output,stride=1,padding=1,
-                                    dilation=1,groups=1):
+                                    dilation=1,groups=1, *, dx_add=None):
     """Small-B probe: batch dX over B, retain the proven BK32 direct dW."""
     return _run_small_direct(
         x,weight,grad_output,stride,padding,dilation,groups,
-        "group_bmm",dw_schedule=(32,32,32,4))
+        "group_bmm",dw_schedule=(32,32,32,4), dx_add=dx_add)
 
 
 def conv_bwd_v16_s2_32(x,weight,grad_output,stride=2,padding=1,
@@ -2905,11 +3026,11 @@ def conv_bwd_v16_s2_64(x,weight,grad_output,stride=2,padding=1,
 
 
 def conv_bwd_v16_s2_mixed64(x,weight,grad_output,stride=2,padding=1,
-                            dilation=1,groups=1):
+                            dilation=1,groups=1, *, dx_add=None):
     """3x3/s2 candidate: high-N dX schedule plus BM64 dW."""
     return _run_resnet_s2(
         x,weight,grad_output,stride,padding,dilation,groups,
-        dx_bm=32,dx_bn=64,dw_bm=64,dw_bn=32)
+        dx_bm=32,dx_bn=64,dw_bm=64,dw_bn=32, dx_add=dx_add)
 
 
 def conv_bwd_v16_s2_mixed64_nosplit(x,weight,grad_output,stride=2,padding=1,
@@ -2945,11 +3066,11 @@ def conv_bwd_v16_pointwise64(x,weight,grad_output,stride=2,padding=0,
 
 
 def conv_bwd_v16_pointwise_mixed64(x,weight,grad_output,stride=2,padding=0,
-                                   dilation=1,groups=1):
+                                   dilation=1,groups=1, *, dx_add=None):
     """1x1/s2 shortcut candidate with high-N dX and BM64 dW."""
     return _run_resnet_s2(
         x,weight,grad_output,stride,padding,dilation,groups,
-        dx_bm=32,dx_bn=64,dw_bm=64,dw_bn=32)
+        dx_bm=32,dx_bn=64,dw_bm=64,dw_bn=32, dx_add=dx_add)
 
 
 def conv_bwd_v16_pointwise_mixed64_nosplit(
@@ -2965,8 +3086,9 @@ def conv_bwd_v12_direct(x,weight,grad_output,stride=1,padding=1,dilation=1,group
     return _run_small_direct(x,weight,grad_output,stride,padding,dilation,groups)
 
 
-def conv_bwd_v12_direct16(x,weight,grad_output,stride=1,padding=1,dilation=1,groups=1):
-    return _run_small_direct(x,weight,grad_output,stride,padding,dilation,groups,"implicit16")
+def conv_bwd_v12_direct16(x,weight,grad_output,stride=1,padding=1,dilation=1,groups=1, *, dx_add=None):
+    return _run_small_direct(x,weight,grad_output,stride,padding,dilation,groups,"implicit16",
+               dx_add=dx_add)
 
 
 def conv_bwd_v12_direct16sq(x,weight,grad_output,stride=1,padding=1,dilation=1,groups=1):
@@ -2982,9 +3104,9 @@ def conv_bwd_v12_direct_bk32(x,weight,grad_output,stride=1,padding=1,dilation=1,
     return _run_small_direct(x,weight,grad_output,stride,padding,dilation,groups,"implicit_bk32")
 
 
-def conv_bwd_v12_bmm_dx(x,weight,grad_output,stride=1,padding=1,dilation=1,groups=1):
+def conv_bwd_v12_bmm_dx(x,weight,grad_output,stride=1,padding=1,dilation=1,groups=1, *, dx_add=None):
     """Ablation: bmm dX columns + fold, with the same fused direct dW/dB."""
-    return _run_small_direct(x,weight,grad_output,stride,padding,dilation,groups,"bmm")
+    return _run_small_direct(x,weight,grad_output,stride,padding,dilation,groups,"bmm", dx_add=dx_add)
 
 
 def conv_bwd_v10(x,weight,grad_output,stride=1,padding=1,dilation=1,groups=1):
@@ -2992,25 +3114,26 @@ def conv_bwd_v10(x,weight,grad_output,stride=1,padding=1,dilation=1,groups=1):
     return _run(x,weight,grad_output,stride,padding,dilation,groups,joint=True)
 
 
-def conv_bwd_separate_bmm(x,weight,grad_output,stride=1,padding=1,dilation=1,groups=1):
+def conv_bwd_separate_bmm(x,weight,grad_output,stride=1,padding=1,dilation=1,groups=1, *, dx_add=None):
     """Ablation: F(4,3) dX and batched-GEMM dW, recomputing dY transform."""
     return _run(x,weight,grad_output,stride,padding,dilation,groups,
-                gemm=launch_f4_gemm_bmm,f4=True,f4_dx=True)
+                gemm=launch_f4_gemm_bmm,f4=True,f4_dx=True, dx_add=dx_add)
 
 
-def conv_bwd_separate_f4(x,weight,grad_output,stride=1,padding=1,dilation=1,groups=1):
+def conv_bwd_separate_f4(x,weight,grad_output,stride=1,padding=1,dilation=1,groups=1, *, dx_add=None):
     """Ablation: F(4,3) dX and dW, but transform dY separately."""
-    return _run(x,weight,grad_output,stride,padding,dilation,groups,f4=True,f4_dx=True)
+    return _run(x,weight,grad_output,stride,padding,dilation,groups,f4=True,f4_dx=True, dx_add=dx_add)
 
 
-def conv_bwd_v9(x,weight,grad_output,stride=1,padding=1,dilation=1,groups=1):
+def conv_bwd_v9(x,weight,grad_output,stride=1,padding=1,dilation=1,groups=1, *, dx_add=None):
     """v9 baseline: direct GEMM+fold dX and F(4,3) dW."""
-    return _run(x,weight,grad_output,stride,padding,dilation,groups,f4=True)
+    return _run(x,weight,grad_output,stride,padding,dilation,groups,f4=True, dx_add=dx_add)
 
 
-def conv_bwd_v7(x,weight,grad_output,stride=1,padding=1,dilation=1,groups=1):
+def conv_bwd_v7(x,weight,grad_output,stride=1,padding=1,dilation=1,groups=1, *, dx_add=None):
     """Explicit v7 baseline with its original GEMM and identical buffers."""
-    return _run(x,weight,grad_output,stride,padding,dilation,groups,launch_winograd_gemm_v7)
+    return _run(x,weight,grad_output,stride,padding,dilation,groups,launch_winograd_gemm_v7,
+               dx_add=dx_add)
 
 
 def conv_bwd_v8(x,weight,grad_output,stride=1,padding=1,dilation=1,groups=1):
@@ -3167,7 +3290,7 @@ def select_algorithm(x,weight,grad_output,stride=1,padding=1,dilation=1,
 
 
 def _conv_bwd_torch_group_first(x, weight, grad_output, stride, padding, dilation, groups,
-                               *, per_group=False):
+                               *, per_group=False, dx_add=None):
     if x.ndim != 5 or weight.ndim != 5 or grad_output.ndim != 5:
         raise ValueError("expected 5D group-first inputs")
     g, b, c = x.shape[:3]
@@ -3175,9 +3298,11 @@ def _conv_bwd_torch_group_first(x, weight, grad_output, stride, padding, dilatio
             or grad_output.shape[:3] != (g,b,weight.shape[1])):
         raise ValueError("inconsistent group-first input, weight, grad_output or groups")
     if per_group:
-        return _torch_group_first_chunked(
+        result = _torch_group_first_chunked(
             x, weight, grad_output, stride, padding, dilation, groups_per_call=1)
-    return _torch_group_first(x, weight, grad_output, stride, padding, dilation)
+    else:
+        result = _torch_group_first(x, weight, grad_output, stride, padding, dilation)
+    return _add_dx_to_result(result, dx_add)
 
 
 _ALGORITHM_TABLE={
@@ -3453,7 +3578,8 @@ def _s2_pack_columns_dy(D, PACKED, B: tl.constexpr, O: tl.constexpr,
 def _s2_fold_columns(Z, DX, B: tl.constexpr, C: tl.constexpr, H: tl.constexpr,
                      W: tl.constexpr, P: tl.constexpr, Q: tl.constexpr,
                      BLOCK: tl.constexpr, DIRECT_CENTER: tl.constexpr = False,
-                     PAIR_STORES: tl.constexpr = False):
+                     PAIR_STORES: tl.constexpr = False,
+                     ADD_DX=None, ADD_FIRST=0, ADD_COUNT=0, ADD_MODE: tl.constexpr=0):
     """Gather the stride-2 dX parities from one [C*9,B*P*Q] product."""
     i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     group = tl.program_id(1)
@@ -3467,12 +3593,13 @@ def _s2_fold_columns(Z, DX, B: tl.constexpr, C: tl.constexpr, H: tl.constexpr,
     taps: tl.constexpr = 8 if DIRECT_CENTER else 9
     shift: tl.constexpr = 1 if DIRECT_CENTER else 0
     z = Z + (group * C + ci) * taps * n + batch * pq + pos
-    x = DX + ((group * B + batch) * C + ci) * H * W + 2 * py * W + 2 * px
+    x = ((group * B + batch) * C + ci) * H * W + 2 * py * W + 2 * px
 
     if not DIRECT_CENTER:
         even_even = tl.load(z + 4 * n, valid, 0.)
         if not PAIR_STORES:
-            tl.store(x, even_even, valid)
+            _store_dx(DX, x, even_even, valid,
+                      group, B*C*H*W, ADD_DX, ADD_FIRST, ADD_COUNT, ADD_MODE)
     even_odd = (tl.load(z + 3 * n + 1, valid & odd_x & next_x, 0.)
                 + tl.load(z + (5 - shift) * n, valid & odd_x, 0.))
     odd_even = (tl.load(z + n + Q, valid & odd_y & next_y, 0.)
@@ -3487,22 +3614,28 @@ def _s2_fold_columns(Z, DX, B: tl.constexpr, C: tl.constexpr, H: tl.constexpr,
         # This schedule uses even H,W, so all such pairs are in bounds.
         j = tl.program_id(0) * (2 * BLOCK) + tl.arange(0, 2 * BLOCK)
         row, col = j // W % P, j % W
-        dst = DX + ((group * B + j // (2 * C * pq)) * C + j // (2 * pq) % C) * H * W
+        dst = ((group * B + j // (2 * C * pq)) * C + j // (2 * pq) % C) * H * W
         dst += 2 * row * W + col
         valid_pair = j < 2 * B * C * pq
-        tl.store(dst, tl.interleave(even_even, even_odd), valid_pair)
-        tl.store(dst + W, tl.interleave(odd_even, odd_odd), valid_pair)
+        _store_dx(DX, dst, tl.interleave(even_even, even_odd), valid_pair,
+                  group, B*C*H*W, ADD_DX, ADD_FIRST, ADD_COUNT, ADD_MODE)
+        _store_dx(DX, dst + W, tl.interleave(odd_even, odd_odd), valid_pair,
+                  group, B*C*H*W, ADD_DX, ADD_FIRST, ADD_COUNT, ADD_MODE)
     else:
-        tl.store(x + 1, even_odd, valid & odd_x)
-        tl.store(x + W, odd_even, valid & odd_y)
-        tl.store(x + W + 1, odd_odd, both_odd)
+        _store_dx(DX, x + 1, even_odd, valid & odd_x,
+                  group, B*C*H*W, ADD_DX, ADD_FIRST, ADD_COUNT, ADD_MODE)
+        _store_dx(DX, x + W, odd_even, valid & odd_y,
+                  group, B*C*H*W, ADD_DX, ADD_FIRST, ADD_COUNT, ADD_MODE)
+        _store_dx(DX, x + W + 1, odd_odd, both_odd,
+                  group, B*C*H*W, ADD_DX, ADD_FIRST, ADD_COUNT, ADD_MODE)
 
 
 @triton.jit
 def _s2_packed_dx(D, W, DX, B: tl.constexpr, C: tl.constexpr, O: tl.constexpr,
                   H: tl.constexpr, WI: tl.constexpr, P: tl.constexpr, Q: tl.constexpr,
                   YP: tl.constexpr, XP: tl.constexpr, BM: tl.constexpr,
-                  BN: tl.constexpr, BK: tl.constexpr, PRECISION: tl.constexpr):
+                  BN: tl.constexpr, BK: tl.constexpr, PRECISION: tl.constexpr,
+                  ADD_DX=None, ADD_FIRST=0, ADD_COUNT=0, ADD_MODE: tl.constexpr=0):
     """One parity of dX as [C,K] @ [K,B*phase_H*phase_W]."""
     tile, group = tl.program_id(0), tl.program_id(1)
     phase_h: tl.constexpr = (H + 1 - YP) // 2
@@ -3533,8 +3666,9 @@ def _s2_packed_dx(D, W, DX, B: tl.constexpr, C: tl.constexpr, O: tl.constexpr,
 
     x_offset = ((group * B + batch[None, :]) * C + ci[:, None]) * (H * WI)
     spatial_offset = (2 * oy + YP) * WI + 2 * ox + XP
-    tl.store(DX + x_offset + spatial_offset[None, :], acc,
-             (ci[:, None] < C) & (n[None, :] < B * spatial))
+    _store_dx(DX, x_offset + spatial_offset[None, :], acc,
+              (ci[:, None] < C) & (n[None, :] < B * spatial),
+              group, B*C*H*WI, ADD_DX, ADD_FIRST, ADD_COUNT, ADD_MODE)
 
 
 @triton.jit
@@ -3544,7 +3678,8 @@ def _tiled_dx_tile(D, W, DX, B: tl.constexpr, C: tl.constexpr, O: tl.constexpr,
               PH: tl.constexpr, PW: tl.constexpr, DH: tl.constexpr, DW: tl.constexpr,
               PY0: tl.constexpr, PX0: tl.constexpr, PACKED: tl.constexpr,
               BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
-              PRECISION: tl.constexpr):
+              PRECISION: tl.constexpr,
+                   ADD_DX=None, ADD_FIRST=0, ADD_COUNT=0, ADD_MODE: tl.constexpr=0):
     """Implicit dX GEMM with one writer per pixel and no columns buffer."""
     tile, group = tl.program_id(0), tl.program_id(1)
     PARITY: tl.constexpr = PY0 >= 0
@@ -3604,8 +3739,9 @@ def _tiled_dx_tile(D, W, DX, B: tl.constexpr, C: tl.constexpr, O: tl.constexpr,
         acc = _dot_fp32(w_tile, d_tile, acc, PRECISION)
 
     x_offset = ((group * B + batch[None, :]) * C + ci[:, None]) * (H * WI)
-    tl.store(DX + x_offset + iy[None, :] * WI + ix[None, :], acc,
-             (ci[:, None] < C) & valid_n[None, :])
+    _store_dx(DX, x_offset + iy[None, :] * WI + ix[None, :], acc,
+              (ci[:, None] < C) & valid_n[None, :],
+              group, B*C*H*WI, ADD_DX, ADD_FIRST, ADD_COUNT, ADD_MODE)
 
 
 @triton.jit
@@ -3615,7 +3751,8 @@ def _tiled_dx(D, W, DX, B: tl.constexpr, C: tl.constexpr, O: tl.constexpr,
               PH: tl.constexpr, PW: tl.constexpr, DH: tl.constexpr, DW: tl.constexpr,
               PARITY: tl.constexpr, PACKED: tl.constexpr,
               BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
-              PRECISION: tl.constexpr):
+              PRECISION: tl.constexpr,
+              ADD_DX=None, ADD_FIRST=0, ADD_COUNT=0, ADD_MODE: tl.constexpr=0):
     if PARITY:
         # Four compile-time tap sets in one launch. Each CTA takes one
         # uniform branch, keeping its reduction and tap divisions constant.
@@ -3623,10 +3760,11 @@ def _tiled_dx(D, W, DX, B: tl.constexpr, C: tl.constexpr, O: tl.constexpr,
             if tl.program_id(2) == phase:
                 _tiled_dx_tile(D, W, DX, B, C, O, H, WI, P, Q, R, S, SH, SW,
                                PH, PW, DH, DW, phase // 2, phase % 2, PACKED,
-                               BM, BN, BK, PRECISION)
+                               BM, BN, BK, PRECISION, ADD_DX, ADD_FIRST, ADD_COUNT, ADD_MODE)
     else:
         _tiled_dx_tile(D, W, DX, B, C, O, H, WI, P, Q, R, S, SH, SW,
-                       PH, PW, DH, DW, -1, -1, PACKED, BM, BN, BK, PRECISION)
+                       PH, PW, DH, DW, -1, -1, PACKED, BM, BN, BK, PRECISION,
+                       ADD_DX, ADD_FIRST, ADD_COUNT, ADD_MODE)
 
 
 @triton.jit
@@ -4042,17 +4180,18 @@ def _tiled_plan(x, weight, d, shape, geometry, algorithm, *, dx_schedule=None, d
     return plan
 
 
-def _launch_tiled_dx(d, weight, dx, workspace, plan, precision, *, pack_weight=True):
+def _launch_tiled_dx(d, weight, dx, workspace, plan, precision, *, pack_weight=True, dx_add=None):
     algorithm = plan["algorithm"]
     bm, bn, bk = plan["dx_tile"]
     if algorithm == "rgb_columns":
-        launch_grad_x_batch_chunked(d, weight, dx, workspace, bm, bn, bk, precision=precision)
+        launch_grad_x_batch_chunked(
+            d, weight, dx, workspace, bm, bn, bk, precision=precision, dx_add=dx_add)
         return
     if algorithm == "s2_parity_packed":
-        _launch_s2_packed_dx(d, weight, dx, workspace, plan, precision, pack_weight)
+        _launch_s2_packed_dx(d, weight, dx, workspace, plan, precision, pack_weight, dx_add=dx_add)
         return
     if algorithm == "s2_columns":
-        _launch_s2_columns_dx(d, weight, dx, workspace, plan, precision)
+        _launch_s2_columns_dx(d, weight, dx, workspace, plan, precision, dx_add=dx_add)
         return
     g, b, c, o, h, w, p, q, r, s = plan["shape"]
     parity = plan["parity"]
@@ -4064,7 +4203,8 @@ def _launch_tiled_dx(d, weight, dx, workspace, plan, precision, *, pack_weight=T
     stride, pad, dilation = plan["geometry"]
     _tiled_dx[grid](d, workspace if packed else weight, dx, b, c, o, h, w, p, q,
                     r, s, *stride, *pad, *dilation, parity, packed, bm, bn, bk,
-                    precision, num_warps=plan["dx_warps"], num_stages=plan["dx_stages"])
+                    precision, *_dx_add_args(dx_add, 0, g),
+                    num_warps=plan["dx_warps"], num_stages=plan["dx_stages"])
 
 
 def _launch_tiled_weight_pack(weight, workspace, *, parity_order=False, coeff_pack=False):
@@ -4077,7 +4217,7 @@ def _launch_tiled_weight_pack(weight, workspace, *, parity_order=False, coeff_pa
     _tiled_pack_weight[grid](weight, workspace, c, o, r * s, 32, parity_order, num_warps=4)
 
 
-def _launch_s2_packed_dx(d, weight, dx, workspace, plan, precision, pack_weight):
+def _launch_s2_packed_dx(d, weight, dx, workspace, plan, precision, pack_weight, *, dx_add=None):
     g, b, c, o, h, w, p, q, _, _ = plan["shape"]
     bm, bn, bk = plan["dx_tile"]
     chunk = workspace.shape[0]
@@ -4089,17 +4229,19 @@ def _launch_s2_packed_dx(d, weight, dx, workspace, plan, precision, pack_weight)
             _launch_tiled_weight_pack(weight[first:end], workspace, parity_order=True,
                                       coeff_pack=plan["coeff_pack"])
         d_chunk, dx_chunk = d[first:end], dx[first:end]
+        add_args = _dx_add_args(dx_add, first, end)
         for yp in range(min(2, h)):
             for xp in range(min(2, w)):
                 phase_h, phase_w = (h + 1 - yp) // 2, (w + 1 - xp) // 2
                 n_tiles = triton.cdiv(b * phase_h * phase_w, bn)
                 grid = (triton.cdiv(c, bm) * n_tiles, end - first)
                 _s2_packed_dx[grid](d_chunk, workspace, dx_chunk, b, c, o, h, w, p, q,
-                                    yp, xp, bm, bn, bk, precision, num_warps=plan["dx_warps"],
+                                    yp, xp, bm, bn, bk, precision, *add_args,
+                                    num_warps=plan["dx_warps"],
                                     num_stages=plan["dx_stages"])
 
 
-def _launch_s2_columns_dx(d, weight, dx, workspace, plan, precision):
+def _launch_s2_columns_dx(d, weight, dx, workspace, plan, precision, *, dx_add=None):
     g, b, c, o, h, w, p, q, _, _ = plan["shape"]
     bm, bn, bk = plan["dx_tile"]
     chunk = workspace.shape[0]
@@ -4114,6 +4256,7 @@ def _launch_s2_columns_dx(d, weight, dx, workspace, plan, precision):
     for first in range(0, g, chunk):
         last = min(first + chunk, g)
         active = last - first
+        add_args = _dx_add_args(dx_add, first, last)
         d_chunk = d[first:last]
         if pack_dy:
             _s2_pack_columns_dy[(triton.cdiv(o * n, 256), active)](
@@ -4123,10 +4266,10 @@ def _launch_s2_columns_dx(d, weight, dx, workspace, plan, precision):
             d_chunk, weight[first:last], z, b, 0, b, b, c, o, p * q,
             bm, bn, bk, precision, pack_dy, dx[first:last] if center else None,
             h if center else 0, w if center else 0, q if center else 0,
-            num_warps=plan["dx_warps"], num_stages=plan["dx_stages"])
+            *(add_args if center else _NO_DX_ADD), num_warps=plan["dx_warps"], num_stages=plan["dx_stages"])
         _s2_fold_columns[(fold_tiles, active)](
             z, dx[first:last], b, c, h, w, p, q, 128, center,
-            plan["columns_pair_stores"], num_warps=4)
+            plan["columns_pair_stores"], *add_args, num_warps=4)
 
 
 def _launch_tiled_dw(x, d, dw, db, workspace, plan, precision, *, packed_x=None):
@@ -4198,7 +4341,7 @@ def _launch_tiled_dw_full(x, d, dw, db, workspace, plan, precision, *, packed_x=
             _launch_tiled_dw_reduce(dwp, dbp, workspace, plan)
 
 
-def _launch_tiled_f4(x, weight, d, dx, dw, db, workspace, precision):
+def _launch_tiled_f4(x, weight, d, dx, dw, db, workspace, precision, *, dx_add=None):
     # Use the v26 joint transforms and shared activation buffer. Only the
     # two GEMMs change tile and precision; the transforms remain FP32.
     def dx_gemm(u, v, m, active, c, o):
@@ -4212,7 +4355,8 @@ def _launch_tiled_f4(x, weight, d, dx, dw, db, workspace, precision):
         launch_f4_gemm_schedule(v, e, u, active, c, o, add, 32, bn, bk, 4,
                                precision=precision)
 
-    launch_joint_f4(x, weight, d, dx, dw, db, workspace, dx_gemm, dw_gemm, compact_tail=True)
+    launch_joint_f4(x, weight, d, dx, dw, db, workspace, dx_gemm, dw_gemm,
+                    compact_tail=True, dx_add=dx_add)
 
 
 @functools.lru_cache(maxsize=512)
@@ -4255,7 +4399,7 @@ def _large_batch_f4_plan(shape, geometry, precision, *, expanded=False):
     return best[1] if best is not None else None
 
 
-def _run_f4_large_batch(x, weight, d, plan):
+def _run_f4_large_batch(x, weight, d, plan, *, dx_add=None):
     x, weight, d = (t.contiguous() for t in (x, weight, d))
     g, b, c, h, w = x.shape
     o = weight.shape[1]
@@ -4276,6 +4420,7 @@ def _run_f4_large_batch(x, weight, d, plan):
         part = slice(first, first + groups)
         xp, dp, dxp, dwp, dbp = x[part], d[part], dx[part], dw[part], db[part]
         active = xp.shape[0]
+        add_args = _dx_add_args(dx_add, first, first + active)
         launch_f4_pack_weight_dx(weight[part], u)
         for start in range(0, total, capacity):
             width = min(capacity, triton.cdiv(total - start, 32) * 32)
@@ -4289,7 +4434,7 @@ def _run_f4_large_batch(x, weight, d, plan):
                 ep, dbp, o, width, start != 0, triton.next_power_of_2(width), num_warps=4)
             launch_f4_dx_gemm_schedule(u, vp, mp, active, c, o, 64, 64, 32, 4,
                                        precision="tf32x3")
-            launch_f4_dx_output(mp, dxp, start)
+            launch_f4_dx_output(mp, dxp, start, add_args=add_args)
             launch_f4_pack_x(xp, vp, start)
             add = start != 0
             _wg_f4_gemm[(triton.cdiv(o, 32) * triton.cdiv(c, 64), active, 36 * split)](
@@ -4308,7 +4453,8 @@ def _run_f4_large_batch(x, weight, d, plan):
 
 @torch.no_grad()
 def _run_tiled(x, weight, d, stride, padding, dilation, groups, algorithm, precision,
-               *, dx_schedule=None, dw_schedule=None, large_batch_tc=None, measured_auto=False):
+               *, dx_schedule=None, dw_schedule=None, large_batch_tc=None, measured_auto=False,
+               dx_add=None):
     geometry = _pair(stride), _pair(padding), _pair(dilation)
     shape = _validate_general(x, weight, d, *geometry, groups)
     if precision != "ieee" and (torch.version.hip is not None or _tiled_device(x.device)[0] < 8):
@@ -4317,7 +4463,7 @@ def _run_tiled(x, weight, d, stride, padding, dilation, groups, algorithm, preci
     if measured_auto and algorithm == "auto" and schedules_default and large_batch_tc is not False:
         measured = _measured_tc_algorithm(x, shape, geometry)
         if measured == "v11_joint_bmm":
-            return conv_bwd_v11_joint_bmm(x, weight, d, *geometry, groups)
+            return conv_bwd_v11_joint_bmm(x, weight, d, *geometry, groups, dx_add=dx_add)
         if measured is not None:
             algorithm = measured
     if algorithm == "torch_stem7":
@@ -4327,7 +4473,7 @@ def _run_tiled(x, weight, d, stride, padding, dilation, groups, algorithm, preci
             raise ValueError("torch_stem7 requires RGB 7x7/s2/p3/d1 with cuDNN enabled and default schedules")
         with torch.cuda.device(x.device):
             x, weight, d = (t.contiguous() for t in (x, weight, d))
-            return _torch_stem7_bwd(x, weight, d, geometry)
+            return _add_dx_to_result(_torch_stem7_bwd(x, weight, d, geometry), dx_add)
     explicit_f4 = algorithm in ("winograd_f4_large_batch", "winograd_f4_equal_channels")
     auto_f4 = (large_batch_tc is None or large_batch_tc) and algorithm == "auto" and schedules_default
     if explicit_f4 or auto_f4:
@@ -4335,7 +4481,7 @@ def _run_tiled(x, weight, d, stride, padding, dilation, groups, algorithm, preci
             shape, geometry, precision, expanded=algorithm == "winograd_f4_equal_channels")
         if large_plan is not None and schedules_default:
             with torch.cuda.device(x.device):
-                return _run_f4_large_batch(x, weight, d, large_plan)
+                return _run_f4_large_batch(x, weight, d, large_plan, dx_add=dx_add)
         if explicit_f4:
             raise ValueError(f"{algorithm} requires eligible 3x3/s1/p1 equal-channel inputs "
                              "with TF32x3, workspace, and the default dX/dW schedule")
@@ -4353,10 +4499,10 @@ def _run_tiled(x, weight, d, stride, padding, dilation, groups, algorithm, preci
         dx, dw, db = torch.empty_like(x), torch.empty_like(weight), x.new_empty((g, o))
         if algorithm == "winograd_f4":
             workspace = joint_f4_workspace_flat(x, d, plan=plan["f4"])
-            _launch_tiled_f4(x, weight, d, dx, dw, db, workspace, precision)
+            _launch_tiled_f4(x, weight, d, dx, dw, db, workspace, precision, dx_add=dx_add)
         else:
             workspace = x.new_empty(plan["dx_workspace"]) if plan["dx_workspace"] else None
-            _launch_tiled_dx(d, weight, dx, workspace, plan, precision)
+            _launch_tiled_dx(d, weight, dx, workspace, plan, precision, dx_add=dx_add)
             del workspace
             workspace = x.new_empty(plan["dw_workspace"]) if plan["dw_workspace"] else None
             packed_x_shape = plan["packed_x_workspace"]
@@ -4367,12 +4513,17 @@ def _run_tiled(x, weight, d, stride, padding, dilation, groups, algorithm, preci
 
 def conv_bwd(x,weight,grad_output,stride=1,padding=1,dilation=1,groups=1,*,
              algorithm="auto",dx_schedule=None,tensor_core=False,precision=None,
-             dw_schedule=None,large_batch_tc=None):
+             dw_schedule=None,large_batch_tc=None,add_dx=None,add_dx_group_start=0,
+             vfuse=True):
     """Direct-call group-first convolution backward with automatic selection.
 
     Inputs and outputs use ``[G,B,C,H,W]``, ``[G,O,C,R,S]`` and
     ``[G,B,O,P,Q]`` / ``[G,B,C,H,W]``, ``[G,O,C,R,S]``, ``[G,O]``.
-    The signature intentionally matches the user-facing baseline.
+    If supplied, add_dx[G_add,B,C,H,W] is added only to the final grad_x
+    groups [add_dx_group_start:add_dx_group_start+G_add]. No zero padding
+    is needed. add_dx=None (default) keeps the original computation.
+    vfuse=True uses the selected provider's add_dx path. vfuse=False
+    applies add_dx with Torch after the selected provider returns.
     "auto" uses v26 measured overrides. "custom_auto" selects a custom kernel
     by the v24 rules. "torch_group_first" and "torch_g1" explicitly use Torch.
     Auto uses IEEE implicit for the standard 7x7/s2/p3 stem and 3x3/s1/p1
@@ -4421,23 +4572,35 @@ def conv_bwd(x,weight,grad_output,stride=1,padding=1,dilation=1,groups=1,*,
     and tap_planes_k64 dW schedules pack horizontal shifts with a one-row
     vertical halo and round packed X once in TF32 mode.
     """
+    dx_add = None
+    if add_dx is not None or add_dx_group_start != 0:
+        dx_add = _prepare_dx_add(x, add_dx, add_dx_group_start, contiguous=vfuse)
+        if dx_add is not None and not vfuse:
+            result = conv_bwd(
+                x, weight, grad_output, stride, padding, dilation, groups,
+                algorithm=algorithm, dx_schedule=dx_schedule, tensor_core=tensor_core,
+                precision=precision, dw_schedule=dw_schedule, large_batch_tc=large_batch_tc,
+            )
+            return _add_dx_to_result(result, dx_add)
     if tensor_core or precision is not None or algorithm in _TILED_ALGORITHMS or dw_schedule is not None:
         mode = _tiled_precision(tensor_core, precision)
-        return _run_tiled(x, weight, grad_output, stride, padding, dilation, groups, algorithm, mode,
-                          dx_schedule=dx_schedule, dw_schedule=dw_schedule,
-                          large_batch_tc=large_batch_tc, measured_auto=tensor_core and precision is None)
+        return _run_tiled(
+            x, weight, grad_output, stride, padding, dilation, groups, algorithm, mode,
+            dx_schedule=dx_schedule, dw_schedule=dw_schedule, large_batch_tc=large_batch_tc,
+            measured_auto=tensor_core and precision is None, dx_add=dx_add)
     if dx_schedule is not None:
         if dx_schedule not in ("width_f4", "stream4") or algorithm not in (
                 "v21_bmm_dx", "v21_bmm_dx_fused_dw", "v23_f4_bmm_dw"):
             raise ValueError("dx_schedule requires an explicit small-B BMM-dX control and width_f4 or stream4")
     if algorithm == "v18_allg":
-        return conv_bwd_v18_joint_flat128_allg(x, weight, grad_output, stride, padding, dilation, groups)
+        return conv_bwd_v18_joint_flat128_allg(
+            x, weight, grad_output, stride, padding, dilation, groups, dx_add=dx_add)
     if algorithm in ("v20_joint_direct", "v20_split_direct"):
         return _v20_direct(x, weight, grad_output, stride, padding, dilation, groups,
-                           joint=algorithm=="v20_joint_direct")
+                           joint=algorithm=="v20_joint_direct", dx_add=dx_add)
     if algorithm=="v20_balanced_f4":
         return _run_joint_variant(x, weight, grad_output, stride, padding, dilation,
-                                  groups, balanced=True)
+                                  groups, balanced=True, dx_add=dx_add)
     if algorithm in ("auto", "custom_auto"):
         # Full tensor validation belongs to the chosen provider.
         g,b,c,h,w=x.shape;_,o,_,r,s=weight.shape;_,_,_,p,q=grad_output.shape
@@ -4448,11 +4611,12 @@ def conv_bwd(x,weight,grad_output,stride=1,padding=1,dilation=1,groups=1,*,
             algorithm = _select_algorithm_metadata(*metadata)
         if algorithm == "implicit":
             return _run_tiled(x, weight, grad_output, stride, padding, dilation, groups,
-                              "implicit", "ieee")
+                              "implicit", "ieee", dx_add=dx_add)
     if algorithm in _V21_ALGORITHMS:
-        return _run_v21(x, weight, grad_output, stride, padding, dilation, groups, algorithm, dx_schedule)
+        return _run_v21(x, weight, grad_output, stride, padding, dilation, groups,
+                        algorithm, dx_schedule, dx_add=dx_add)
     provider = _ALGORITHM_TABLE.get(algorithm)
     if provider is None:
         raise ValueError(f"unknown algorithm {algorithm!r}")
-    return provider(x,weight,grad_output,stride,padding,dilation,groups)
+    return provider(x,weight,grad_output,stride,padding,dilation,groups,dx_add=dx_add)
 

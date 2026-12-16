@@ -1,9 +1,12 @@
 # 11.11 增加了time_stats['kernel'] 范围一直从outer loop
 # 从outer loop 到for c 之间有一段clone & cat。 这个按照MTT的习惯，不计入kernel time的统计范围。
+# FF packs checkpoints as [Fuse, B, C, H, W], exposed as [Fuse*B, C, H, W].
+# Core timing has its own barriers; every complete iteration also ends with a barrier.
 # import os
 import time
 import copy
 import argparse
+import inspect
 import torch.nn.functional as F
 import sys
 import numpy as np
@@ -22,22 +25,45 @@ from utils_flex import set_random_seed
 # The project's utils_dc.get_network currently constructs original networks.
 # Keep a single local factory so the caller gets the appropriate interface.
 # 新的接口，原始的get_network改为_get_original_network，
-def get_network(model, channel, num_classes, im_size, Fuse=1, v_fuse=False):
+def get_network(model, channel, num_classes, im_size, Fuse=1, v_fuse=False, layout='f_f', use_tc=True):
     if Fuse == 1:
         if model == 'ViT':
             return ViT(img_size=im_size[0], in_channels=channel, num_classes=num_classes)
         return _get_original_network(model, channel, num_classes, im_size)
-    return get_fused_network(model, channel, num_classes, im_size, Fuse=Fuse, v_fuse=v_fuse)
-def get_fused_network(model, channel, num_classes, im_size, Fuse=1, v_fuse=False):
+    return get_fused_network(model, channel, num_classes, im_size, Fuse=Fuse, v_fuse=v_fuse, layout=layout, use_tc=use_tc)
+def get_fused_network(model, channel, num_classes, im_size, Fuse=1, v_fuse=False, layout='f_f', use_tc=True):
     if model == 'ConvNet':
-        return Conv_Flexfuse(channel=channel, num_classes=num_classes, net_width=128, im_size=im_size, Fuse=Fuse, v_fuse=v_fuse)
+        return Conv_Flexfuse(channel=channel, num_classes=num_classes, net_width=128, im_size=im_size, Fuse=Fuse, v_fuse=v_fuse, layout=layout, use_tc=use_tc)
+    # Retain the legacy BF constructor for the other model families.
+    # FF must be explicitly supported by their own implementation.
+    layout_options = {'layout': layout} if layout != 'b_f' else {}
+    if not use_tc:
+        cls = {'ResNet18': ResNet18_FlexFuse, 'ViT': ViT_FlexFuse, 'VGG11': VGG11_Flexfuse}.get(model)
+        if cls is not None and 'use_tc' in inspect.signature(cls).parameters:
+            layout_options['use_tc'] = False
     if model == 'ResNet18':
-        return ResNet18_FlexFuse(channel=channel, num_classes=num_classes, Fuse=Fuse, v_fuse=v_fuse)
+        return ResNet18_FlexFuse(channel=channel, num_classes=num_classes, Fuse=Fuse, v_fuse=v_fuse, **layout_options)
     if model == 'ViT':
-        return ViT_FlexFuse(img_size=im_size[0], in_channels=channel, num_classes=num_classes, Fuse=Fuse, v_fuse=v_fuse)
+        return ViT_FlexFuse(img_size=im_size[0], in_channels=channel, num_classes=num_classes, Fuse=Fuse, v_fuse=v_fuse, **layout_options)
     if model == 'VGG11':
-        return VGG11_Flexfuse(channel=channel, num_classes=num_classes, Fuse=Fuse, im_size=im_size, v_fuse=v_fuse)
+        return VGG11_Flexfuse(channel=channel, num_classes=num_classes, Fuse=Fuse, im_size=im_size, v_fuse=v_fuse, **layout_options)
     raise ValueError(f'Unsupported fused-model configuration: {model}, Fuse={Fuse}')
+def canonical_parameter_shapes(net):
+    """Single-checkpoint DC shapes in the existing parameter iteration order."""
+    params = list(net.parameters())
+    shapes = [tuple(p.shape) for p in params]
+    if isinstance(net, Conv_Flexfuse):
+        if net.Fuse != 1:
+            raise ValueError('canonical_parameter_shapes expects a Fuse=1 student')
+        # FF Linear may store [1,K,I] / [1,K]. Match loss must still see
+        # the original Linear [K,I] / [K], especially for the 1D bias rule.
+        head = net.get_weight_pack()['head']
+        weight, bias = head['linw'], head['linb']
+        head_shapes = {id(weight): (net.num_classes, weight.numel() // net.num_classes)}
+        if bias is not None:
+            head_shapes[id(bias)] = (net.num_classes,)
+        shapes = [head_shapes.get(id(p), shape) for p, shape in zip(params, shapes)]
+    return shapes
 def snapshot_params(net):
     return tuple(p.detach().clone() for p in net.parameters())
 def pack_checkpoints(checkpoints):
@@ -68,7 +94,10 @@ class FusedLogitsWrapper(nn.Module):
         super().__init__()
         self.net = net
     def forward(self, x):
-        out = self.net(x)
+        # FF forward() is a manual-differentiation kernel. Ordinary student
+        # SGD uses the existing autograd path with the same Parameters.
+        out = (self.net.forward_autograd(x) if isinstance(self.net, Conv_Flexfuse)
+               else self.net(x))
         return out[0] if isinstance(out, tuple) else out
     # 计算gw + loss
 def manual_fused_class_gradient(fused, flat_params, base_shapes, real, syn, labels_real,
@@ -78,18 +107,27 @@ def manual_fused_class_gradient(fused, flat_params, base_shapes, real, syn, labe
     """
     with torch.no_grad():
         Fuse = args.Fuse
-        xr = real.repeat(1, Fuse, 1, 1)
-        xs = syn.detach().repeat(1, Fuse, 1, 1)
-        if args.model == 'ViT':
-            yr = labels_real.repeat_interleave(Fuse)
-            ys = labels_syn.repeat_interleave(Fuse)
-        else:
+        layout = args.datalayout
+        if layout == 'f_f':
+            xr = real.repeat(Fuse, 1, 1, 1)
+            xs = syn.detach().repeat(Fuse, 1, 1, 1)
             yr = labels_real.repeat(Fuse)
             ys = labels_syn.repeat(Fuse)
+        elif layout == 'b_f':
+            xr = real.repeat(1, Fuse, 1, 1)
+            xs = syn.detach().repeat(1, Fuse, 1, 1)
+            if args.model == 'ViT':
+                yr = labels_real.repeat_interleave(Fuse)
+                ys = labels_syn.repeat_interleave(Fuse)
+            else:
+                yr = labels_real.repeat(Fuse)
+                ys = labels_syn.repeat(Fuse)
+        else:
+            raise ValueError('datalayout must be f_f or b_f')
         if time_stats is not None and args.use_barrier and args.split_fwd_barrier and torch.cuda.is_available():
             torch.cuda.synchronize()
         if time_stats is not None:
-            fwd_start = time.time()
+            fwd_start = time.perf_counter()
         if flat_params is None:
             if args.model == 'VGG11':
                 _, tape_real = fused(xr, return_tape=True)
@@ -132,7 +170,7 @@ def manual_fused_class_gradient(fused, flat_params, base_shapes, real, syn, labe
         if time_stats is not None:
             if args.use_barrier and args.split_fwd_barrier and torch.cuda.is_available():
                 torch.cuda.synchronize()
-            fwd_end = time.time()
+            fwd_end = time.perf_counter()
             time_stats['fwd'] += fwd_end - fwd_start
             time_stats['bwd_start'] = fwd_end
         seeds = torch.autograd.grad(dist, gs_leaf, allow_unused=True)
@@ -144,7 +182,12 @@ def manual_fused_class_gradient(fused, flat_params, base_shapes, real, syn, labe
             dx_fused = fused.call_with_param(flat_params, fused.module.run_double_bwd_full, tape=tape_syn, d_activates_list=dacts, d_bwd_state=d_bwd_state, dd_tensors_all=dd_tensors, Fuse=Fuse)
         if dx_fused.shape != xs.shape:
             raise RuntimeError(f'Double backward input gradient shape {tuple(dx_fused.shape)} != {tuple(xs.shape)}')
-        dx = dx_fused.reshape(syn.shape[0], Fuse, *syn.shape[1:]).sum(dim=1)
+        # The matching loss already averages checkpoints. Only sum the
+        # replicated input gradients here; a second mean would divide twice.
+        if layout == 'f_f':
+            dx = dx_fused.reshape(Fuse, syn.shape[0], *syn.shape[1:]).sum(dim=0)
+        else:
+            dx = dx_fused.reshape(syn.shape[0], Fuse, *syn.shape[1:]).sum(dim=1)
     return dx, dist.detach()
 def network_train_once(net, optimizer_net, criterion, image_syn, label_syn, args):
     """ONE original network-training block; input images kept fixed and detached."""
@@ -179,13 +222,21 @@ def main():
     parser.add_argument('--save_path', type=str, default='result', help='path to save results')
     parser.add_argument('--dis_metric', type=str, default='ours', help='distance metric')
     parser.add_argument('--Fuse', type=int, default=2, help='number of consecutive network checkpoints')
+    parser.add_argument('--datalayout', choices=['f_f', 'b_f'], default='f_f', help='fused activation layout; f_f uses [Fuse*B,C,H,W]')
     parser.add_argument('--fuse_mask_list', type=int, nargs='+', default=None, help='all-one fuse mask, e.g. 1 1 1')
     parser.add_argument('--v_fuse', action=argparse.BooleanOptionalAction, default=False)
-    parser.add_argument('--use-barrier', dest='use_barrier', action=argparse.BooleanOptionalAction, default=False, help='use explicit cuda.synchronize timing')
-    parser.add_argument('--split-fwd-barrier', action=argparse.BooleanOptionalAction, default=False, help='split timing of first-order work and image backward')
+    parser.add_argument('--use-tc', action=argparse.BooleanOptionalAction, default=True,
+                        help='retain default precision settings. --no-use-tc disables PyTorch TF32 and passes use_tc=False to supported fused models')
+    parser.add_argument('--use-barrier', dest='use_barrier', action=argparse.BooleanOptionalAction, default=False, help='report synchronized class-work Kernel time; iteration boundaries always synchronize')
+    parser.add_argument('--split-fwd-barrier', action=argparse.BooleanOptionalAction, default=False, help='split timing of first-order work and image backward; also enables --use-barrier')
     parser.add_argument('--skip_eval', action='store_true', help='skip expensive synthetic dataset evaluation')
     parser.add_argument('--AccTest', type=bool, default=False, help='num of models being stacked')
     args = parser.parse_args()
+    if not args.use_tc:
+        torch.backends.cudnn.allow_tf32 = False
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.set_float32_matmul_precision('highest')
+    args.use_barrier = args.use_barrier or args.split_fwd_barrier
     if args.fuse_mask_list is not None:
         if any(m != 1 for m in args.fuse_mask_list):
             raise ValueError('Current DC fused implementation only supports all-one --fuse_mask_list')
@@ -271,7 +322,7 @@ def main():
         if args.Fuse > 1:
             # Multi-checkpoint case stays stateless: ordinary net owns SGD state and ReparamModule receives packed checkpoints.
             init_rng = torch.get_rng_state()
-            fused_raw = get_fused_network(args.model, channel, num_classes, im_size, Fuse=args.Fuse, v_fuse=args.v_fuse).to(args.device)
+            fused_raw = get_fused_network(args.model, channel, num_classes, im_size, Fuse=args.Fuse, v_fuse=args.v_fuse, layout=args.datalayout, use_tc=args.use_tc).to(args.device)
             torch.set_rng_state(init_rng)
             fused_shapes = [tuple(p.shape) for p in fused_raw.parameters()]
             fused = ReparamModule(fused_raw).train()
@@ -320,21 +371,24 @@ def main():
                 image_syn_vis[image_syn_vis<0] = 0.0
                 image_syn_vis[image_syn_vis>1] = 1.0
                 save_image(image_syn_vis, save_name, nrow=args.ipc) # Trying normalize = True/False may get better visual effects.
-            if it == warmup:
-                if torch.cuda.is_available():
-                    torch.cuda.synchronize()
+            # Exclude evaluation/preview work and finish any preceding CUDA
+            # work before starting this iteration, including during warmup.
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+                if it == warmup:
                     torch.cuda.reset_peak_memory_stats()
-                total_start = time.time()
+            if measured:
+                iteration_start = time.perf_counter()
             if args.Fuse == 1:
-                net = get_fused_network(args.model, channel, num_classes, im_size, Fuse=1, v_fuse=args.v_fuse).to(args.device)
+                net = get_fused_network(args.model, channel, num_classes, im_size, Fuse=1, v_fuse=args.v_fuse, layout=args.datalayout, use_tc=args.use_tc).to(args.device)
                 net.train()
                 fused_for_gm = net
                 train_net = FusedLogitsWrapper(net)
                 optimizer_net = torch.optim.SGD(net.parameters(), lr=args.lr_net)
-                base_shapes = [tuple(p.shape) for p in net.parameters()]
+                base_shapes = canonical_parameter_shapes(net)
             else:
                 # Fuse>1 still uses one ordinary network to generate consecutive checkpoints.
-                net = get_network(args.model, channel, num_classes, im_size, Fuse=1).to(args.device)
+                net = get_network(args.model, channel, num_classes, im_size, Fuse=1, use_tc=args.use_tc).to(args.device)
                 if args.model == 'VGG11':
                     for i, m in enumerate(net.features):
                         if isinstance(m, nn.MaxPool2d):
@@ -353,8 +407,12 @@ def main():
                 for i, (shape, fs) in enumerate(zip(base_shapes, fused_shapes)):
                     if int(np.prod(fs)) != args.Fuse * int(np.prod(shape)):
                         raise RuntimeError(f'Original/fused parameter {i} size mismatch: {shape} -> {fs}')
-                    if args.model != 'ViT' and len(shape) > 0 and fs != (args.Fuse * shape[0], *shape[1:]):
-                        raise RuntimeError(f'Original/fused parameter {i} shape mismatch: {shape} -> {fs}')
+                    if args.model != 'ViT' and len(shape) > 0:
+                        allowed_shapes = [(args.Fuse * shape[0], *shape[1:])]
+                        if args.datalayout == 'f_f':
+                            allowed_shapes.append((args.Fuse, *shape))
+                        if fs not in allowed_shapes:
+                            raise RuntimeError(f'Original/fused parameter {i} shape mismatch: {shape} -> {fs}')
             loss_avg = 0.0
             args.dc_aug_param = None
             for ol in range(args.outer_loop):
@@ -393,7 +451,7 @@ def main():
                 if measured and args.use_barrier:
                     if torch.cuda.is_available():
                         torch.cuda.synchronize()
-                    kernel_start = time.time()
+                    kernel_start = time.perf_counter()
                 for c in range(num_classes):
                     img_real = get_images(c, args.batch_real)
                     lab_real = torch.full((img_real.shape[0],), c, device=args.device, dtype=torch.long)
@@ -423,13 +481,13 @@ def main():
                     if measured and args.use_barrier and args.split_fwd_barrier:
                         if torch.cuda.is_available():
                             torch.cuda.synchronize()
-                        image_bwd_end = time.time()
+                        image_bwd_end = time.perf_counter()
                         time_stats['bwd'] += image_bwd_end - time_stats.pop('bwd_start')
                     loss_ol += loss_class #只是记录loss用。已经将梯度累积完毕了
                 if measured and args.use_barrier:
                     if torch.cuda.is_available():
                         torch.cuda.synchronize()
-                    time_stats['kernel'] += time.time() - kernel_start
+                    time_stats['kernel'] += time.perf_counter() - kernel_start
                 if args.AccTest:
                     print("----GRAD L2-----", image_syn.grad.norm().item())
                 optimizer_img.step()
@@ -440,12 +498,18 @@ def main():
                     del checkpoints
                 del flat_fused
             loss_avg /= (num_classes*args.outer_loop)
+            # Image SGD and student training follow the core window. Wait
+            # for them on EVERY iteration before recording time or advancing.
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            if measured:
+                time_stats['total'] += time.perf_counter() - iteration_start
             if it == final_iteration:
                 if torch.cuda.is_available():
-                    torch.cuda.synchronize()
+                    # Peak covers all measured iteration work, including the
+                    # checkpoint/student phases; it is not core-only memory.
                     peak_reserved = max(peak_reserved, torch.cuda.max_memory_reserved())
                     peak_allocated = max(peak_allocated, torch.cuda.max_memory_allocated())
-                time_stats['total'] += time.time() - total_start
             if it%10 == 0:
                 print('%s iter = %04d, loss = %.4f' % (get_time(), it, loss_avg))
             if it == final_iteration: # only record the final results

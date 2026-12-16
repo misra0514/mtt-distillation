@@ -1308,26 +1308,54 @@ def grouped_instancenorm_fwd(x, weight, bias, eps=1e-5, v_fuse = True):
 # 一阶导数：
 #########################
 
-def conv_bwd( x, weight,grad_output, stride=1, padding=1, dilation=1, groups=1, layout = 'b_f', use_tc=True):
-    if layout == 'b_f':
-        grad_x, grad_weight, grad_bias = conv_bwd_bfrist( x, weight,grad_output, stride=stride, padding=padding, dilation=dilation, groups=groups)
-    elif layout == 'f_f':
+def conv_bwd(
+    x, weight, grad_output,
+    stride=1, padding=1, dilation=1, groups=1,
+    layout="b_f", use_tc=True, add_dx=None,
+    *, add_dx_group_start=0, v_fuse=False,
+):
+    if layout == "f_f":
         x_g = x.view(groups, -1, *x.shape[1:])
         w_g = weight.view(groups, -1, *weight.shape[1:])
         dy_g = grad_output.view(groups, -1, *grad_output.shape[1:])
 
+        if add_dx is not None and add_dx.ndim == 4:
+            add_dx = add_dx.unflatten(0, (-1, x_g.shape[1]))
+
         grad_x, grad_weight, grad_bias = grouped_conv_bwd(
             x_g, w_g, dy_g,
-            stride=stride, padding=padding,
-            dilation=dilation, groups=groups,
-            tensor_core=use_tc
+            stride=stride, padding=padding, dilation=dilation,
+            groups=groups, tensor_core=use_tc,
+            add_dx=add_dx,
+            add_dx_group_start=add_dx_group_start if add_dx is not None else 0,
+            vfuse=v_fuse,
         )
+        return grad_x.view_as(x), grad_weight.view_as(weight), grad_bias.view(-1)
 
-        grad_x = grad_x.view_as(x)
-        grad_weight = grad_weight.view_as(weight)
-    grad_bias = grad_bias.view(-1)
-    return grad_x, grad_weight, grad_bias
+    if layout != "b_f":
+        raise ValueError(f"Unsupported layout {layout!r}")
 
+    grad_x, grad_weight, grad_bias = conv_bwd_bfrist(
+        x, weight, grad_output, stride, padding, dilation, groups,
+    )
+
+    if add_dx is not None:
+        if add_dx.ndim != 4:
+            raise ValueError("b_f add_dx must have shape [B,G_add*C,H,W]")
+
+        channels = grad_x.shape[1] // groups
+        start = add_dx_group_start * channels
+        width = add_dx.shape[1]
+
+        if width == 0 or width % channels or not 0 <= start <= grad_x.shape[1] - width:
+            raise ValueError("add_dx must cover whole groups within grad_x")
+
+        target = grad_x.narrow(1, start, width)
+        if target.shape != add_dx.shape:
+            raise ValueError("b_f add_dx must match the target slice shape")
+        target.add_(add_dx)
+
+    return grad_x, grad_weight, grad_bias.view(-1)
 
 
 # def grouped_instancenorm_relu_bwd(
@@ -1343,33 +1371,32 @@ def conv_bwd( x, weight,grad_output, stride=1, padding=1, dilation=1, groups=1, 
 #         rows=4 if hw <= 64 else 1,
 #         num_warps=4,
 #     )
-
-    # 输入：[G*B,C,H,W]，weight：[G*C]
-    gb, c, h, w = x.shape
-    g = weight.numel() // c
-    b = gb // g
-    def to_old(t):
-        # [G*B,C,H,W] -> [B,G*C,H,W]
-        return (
-            t.reshape(g, b, c, h, w)
-            .transpose(0, 1)
-            .reshape(b, g * c, h, w)
-        )
-    grad_x, grad_weight, grad_bias = insNormNRelu_bwd(
-        to_old(x),
-        weight,
-        to_old(output),
-        to_old(grad_output),
-        v_fuse=v_fuse,
-    )
-    # [B,G*C,H,W] -> [G*B,C,H,W]
-    grad_x = (
-        grad_x.reshape(b, g, c, h, w)
-        .transpose(0, 1)
-        .reshape(gb, c, h, w)
-    )
-    grad_x, grad_weight, grad_bias = insNormNRelu_bwd(x, weight, output, grad_output, v_fuse=v_fuse)
-    return grad_x, grad_weight, grad_bias
+    # # 输入：[G*B,C,H,W]，weight：[G*C]
+    # gb, c, h, w = x.shape
+    # g = weight.numel() // c
+    # b = gb // g
+    # def to_old(t):
+    #     # [G*B,C,H,W] -> [B,G*C,H,W]
+    #     return (
+    #         t.reshape(g, b, c, h, w)
+    #         .transpose(0, 1)
+    #         .reshape(b, g * c, h, w)
+    #     )
+    # grad_x, grad_weight, grad_bias = insNormNRelu_bwd(
+    #     to_old(x),
+    #     weight,
+    #     to_old(output),
+    #     to_old(grad_output),
+    #     v_fuse=v_fuse,
+    # )
+    # # [B,G*C,H,W] -> [G*B,C,H,W]
+    # grad_x = (
+    #     grad_x.reshape(b, g, c, h, w)
+    #     .transpose(0, 1)
+    #     .reshape(gb, c, h, w)
+    # )
+    # grad_x, grad_weight, grad_bias = insNormNRelu_bwd(x, weight, output, grad_output, v_fuse=v_fuse)
+    # return grad_x, grad_weight, grad_bias
 
 
 # def instanceNorm_relu_bwd(x, weight, output, grad_output, v_fuse = True, layout = 'b_f'):
@@ -1381,6 +1408,7 @@ def conv_bwd( x, weight,grad_output, stride=1, padding=1, dilation=1, groups=1, 
 #     return grad_x, grad_weight, grad_bias
 
 
+# TODO: norm 也可以像bwd一样做fuse.
 
 def insNormNRelu_bwd( x, weight, output, grad_output, v_fuse = True, layout = 'b_f'):
     if layout == 'b_f':
@@ -1425,7 +1453,7 @@ def conv_double_bwd(ggI_opt, ggW_r_opt, ggb_opt, gO_r, weight_r, input,
     output_mask     = [True, True, True],   # 返回 ggO, gI, gW
     layout = 'b_f',
     plan = None, # 
-    use_tc = True
+    use_tc = True,
     ):
     # ggI_opt输入梯度的梯度； ggW_r_opt： w的二阶梯度？； ggb_opt：b的二阶梯度？； gO_r一阶导数的输入gradoutput； input 是conv的input？
     # 返回：输出tensor（grad_output)的二阶梯度。 gI：x的梯度累计； gw weight的梯度累计； bias 应该没有梯度。

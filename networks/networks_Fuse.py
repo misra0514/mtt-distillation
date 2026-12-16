@@ -15,6 +15,10 @@ import torchvision.transforms as transforms
 import torch
 from torch.nn.attention import sdpa_kernel, SDPBackend
 
+from functools import lru_cache
+from bisect import bisect_right
+from types import SimpleNamespace
+
 # from networks.networks_stacked import GroupedLinear # NOTE: 这里取消注释了。因为Fuse->stacked->stacked_basicblock 太长了。不好。
 from networks.networks_basicblock_tritonwrapper import batchNorm2d_backward, batchnorm_double_backwards_fn, batchnorm_double_backwards_fn_new
 from networks.networks_basicblock_tritonwrapper import instanceNorm_backward ,instanceNorm_double_backwards_fn
@@ -41,7 +45,10 @@ from utils_flex import build_global_group_mask, fuse_params_with_mask,split_half
 from networks.grouped_kernels.grouped_conv_fwd import grouped_conv2d
 from networks.networks_stateless_basicblock import grouped_instancenorm_fwd as groupd_instance_norm
 
-
+from utils_flex import (
+    _TorchReferenceOps, _copy_unless_same, _groups,
+    _same_view, _tensor_like, _pair,
+)
 
 def _ff_to_bf(x, fuse):
     """[F*B,C,...] -> [B,F*C,...]."""
@@ -325,9 +332,19 @@ class Conv_Flexfuse_backup(nn.Module):
             x_out = x_out.view(-1,self.num_classes)
         return  x_conv1,x_norm1, x_pool1,x_conv2,x_norm2, x_pool2,x_conv3,x_norm3, x_pool3, x_lin,x_out
 
+
+
+
+__all__ = ["Conv_Flexfuse"]
+
+
 class Conv_Flexfuse(nn.Module):
-    # 
-    def __init__(self, channel=3, num_classes=10, net_width=128, net_depth=3, net_act='relu', net_norm='instancenorm', net_pooling='maxpooling', im_size = (32,32), Fuse=2, v_fuse=True, layout="b_f", use_tc=True):
+    """Three Conv/InstanceNorm/ReLU/AvgPool blocks and a grouped linear head."""
+
+    def __init__(self, channel=3, num_classes=10, net_width=128, net_depth=3,
+                 net_act='relu', net_norm='instancenorm', net_pooling='maxpooling',
+                 im_size=(32, 32), Fuse=2, v_fuse=True, layout="f_f", use_tc=True):
+        GroupedConv2d, NormActive, GroupedLinear = self._project_layers()
         super(Conv_Flexfuse, self).__init__()
         self.Fuse = Fuse
         self.v_fuse = v_fuse
@@ -339,21 +356,30 @@ class Conv_Flexfuse(nn.Module):
         self.im_size = im_size
         Conv = nn.Conv2d if layout == "b_f" else GroupedConv2d
         self.num_classes = num_classes
-        self.conv1 = Conv(in_channels=channel*Fuse, out_channels=net_width*Fuse, kernel_size=3, padding=1, groups=Fuse)  #conv是N，G，C。其中G替换成FUse
-        self.norm1 = NormActive(net_width*Fuse, affine=True) if self.v_fuse or layout == "f_f" else nn.InstanceNorm2d(net_width*Fuse, affine=True) #BN在channel上单独计算，所以目前不用管。
-        # self.norm1 = nn.GroupNorm(net_width*Fuse,net_width*Fuse, affine=True) #BN在channel上单独计算，所以目前不用管。
+        self.conv1 = Conv(in_channels=channel*Fuse, out_channels=net_width*Fuse,
+                          kernel_size=3, padding=1, groups=Fuse)
+        self.norm1 = (NormActive(net_width*Fuse, affine=True)
+                      if self.v_fuse or layout == "f_f"
+                      else nn.InstanceNorm2d(net_width*Fuse, affine=True))
         self.pool1 = nn.AvgPool2d(kernel_size=2)
-        self.conv2 = Conv(in_channels=net_width*Fuse, out_channels=net_width*Fuse, kernel_size=3, padding=1, groups=Fuse)  #conv是N，G，C。其中G替换成FUse
-        self.norm2 = NormActive(net_width*Fuse, affine=True) if self.v_fuse or layout == "f_f" else nn.InstanceNorm2d(net_width*Fuse, affine=True) #BN在channel上单独计算，所以目前不用管。
-        # self.norm2 = nn.GroupNorm(net_width*Fuse,net_width*Fuse, affine=True) #BN在channel上单独计算，所以目前不用管。
+        self.conv2 = Conv(in_channels=net_width*Fuse, out_channels=net_width*Fuse,
+                          kernel_size=3, padding=1, groups=Fuse)
+        self.norm2 = (NormActive(net_width*Fuse, affine=True)
+                      if self.v_fuse or layout == "f_f"
+                      else nn.InstanceNorm2d(net_width*Fuse, affine=True))
         self.pool2 = nn.AvgPool2d(kernel_size=2)
-        self.conv3 = Conv(in_channels=net_width*Fuse, out_channels=net_width*Fuse, kernel_size=3, padding=1, groups=Fuse)  #conv是N，G，C。其中G替换成FUse
-        self.norm3 = NormActive(net_width*Fuse, affine=True) if self.v_fuse or layout == "f_f" else nn.InstanceNorm2d(net_width*Fuse, affine=True) #BN在channel上单独计算，所以目前不用管。
-        # self.norm3 = nn.GroupNorm(net_width*Fuse,net_width*Fuse, affine=True) #BN在channel上单独计算，所以目前不用管。
+        self.conv3 = Conv(in_channels=net_width*Fuse, out_channels=net_width*Fuse,
+                          kernel_size=3, padding=1, groups=Fuse)
+        self.norm3 = (NormActive(net_width*Fuse, affine=True)
+                      if self.v_fuse or layout == "f_f"
+                      else nn.InstanceNorm2d(net_width*Fuse, affine=True))
         self.pool3 = nn.AvgPool2d(kernel_size=2)
-        self.linear = GroupedLinear(net_width * (im_size[0] // 8) * (im_size[1] // 8), num_classes, Fuse, layout=self.layout)
+        self.linear = GroupedLinear(
+            net_width * (im_size[0] // 8) * (im_size[1] // 8),
+            num_classes, Fuse, layout=self.layout)
         if layout == "f_f":
-            for conv, norm in ((self.conv1, self.norm1), (self.conv2, self.norm2), (self.conv3, self.norm3)):
+            for conv, norm in ((self.conv1, self.norm1), (self.conv2, self.norm2),
+                               (self.conv3, self.norm3)):
                 if conv.weight.ndim != 4:
                     raise ValueError("Use the flat-weight GroupedConv2d from ConvNet")
                 # Match the BF non-fused model initialization.
@@ -361,18 +387,69 @@ class Conv_Flexfuse(nn.Module):
                     with torch.no_grad():
                         norm.weight.fill_(1)
                         norm.bias.zero_()
-        self.net_width= net_width
+        self.net_width = net_width
+
+    def forward_autograd(self, x):
+        """Logits for ordinary student training, using this model's Parameters.
+
+        The grouped forward kernels used by forward() do not build an autograd
+        graph. Training therefore uses native PyTorch operators explicitly.
+        Main trains independent Fuse=1 models, so that path needs no packing
+        or output concatenation. Multiple groups retain the chosen FF/BF order.
+        """
+        if self.layout == 'f_f':
+            inputs = x.reshape(self.Fuse, -1, self.channel, *self.im_size)
+        elif self.layout == 'b_f':
+            inputs = x.reshape(-1, self.Fuse, self.channel, *self.im_size).transpose(0, 1)
+        else:
+            raise ValueError('layout must be b_f or f_f')
+        blocks = [(getattr(self, f'conv{i}'), getattr(self, f'norm{i}'),
+                   getattr(self, f'pool{i}')) for i in (1, 2, 3)]
+        linear_weight = self.linear.weight.reshape(self.Fuse, self.num_classes, -1)
+        linear_bias = getattr(self.linear, 'bias', None)
+        if linear_bias is not None:
+            linear_bias = linear_bias.reshape(self.Fuse, self.num_classes)
+        outputs = []
+        for group in range(self.Fuse):
+            current = inputs[group]
+            for conv, norm, pool in blocks:
+                channels = conv.weight.shape[0] // self.Fuse
+                slot = slice(group * channels, (group + 1) * channels)
+                conv_bias = None if conv.bias is None else conv.bias[slot]
+                current = F.conv2d(current, conv.weight[slot], conv_bias,
+                                   stride=conv.stride, padding=conv.padding,
+                                   dilation=conv.dilation, groups=1)
+                norm_weight = None if norm.weight is None else norm.weight.reshape(-1)[slot]
+                norm_bias = None if norm.bias is None else norm.bias.reshape(-1)[slot]
+                current = F.instance_norm(current, weight=norm_weight, bias=norm_bias,
+                                          use_input_stats=True,
+                                          eps=float(getattr(norm, 'eps', 1e-5)))
+                current = pool(F.relu(current))
+            bias = None if linear_bias is None else linear_bias[group]
+            outputs.append(F.linear(current.flatten(1), linear_weight[group], bias))
+        if self.Fuse == 1:
+            return outputs[0]
+        if self.layout == 'f_f':
+            return torch.cat(outputs, dim=0)
+        return torch.stack(outputs, dim=1).reshape(-1, self.num_classes)
+
     def forward(self, x_conv1):
         channels = self.channel * self.Fuse if self.layout == "b_f" else self.channel
         x_conv1 = x_conv1.view(-1, channels, *self.im_size)
         x_norm1 = self.conv1(x_conv1)
-        x_pool1 = F.relu(self.norm1(x_norm1, layout=self.layout)) if self.v_fuse or self.layout == "f_f" else F.relu(self.norm1(x_norm1))
+        x_pool1 = (F.relu(self.norm1(x_norm1, layout=self.layout))
+                   if self.v_fuse or self.layout == "f_f"
+                   else F.relu(self.norm1(x_norm1)))
         x_conv2 = self.pool1(x_pool1)
         x_norm2 = self.conv2(x_conv2)
-        x_pool2 = F.relu(self.norm2(x_norm2, layout=self.layout)) if self.v_fuse or self.layout == "f_f" else F.relu(self.norm2(x_norm2))
+        x_pool2 = (F.relu(self.norm2(x_norm2, layout=self.layout))
+                   if self.v_fuse or self.layout == "f_f"
+                   else F.relu(self.norm2(x_norm2)))
         x_conv3 = self.pool2(x_pool2)
         x_norm3 = self.conv3(x_conv3)
-        x_pool3 = F.relu(self.norm3(x_norm3, layout=self.layout)) if self.v_fuse or self.layout == "f_f" else F.relu(self.norm3(x_norm3))
+        x_pool3 = (F.relu(self.norm3(x_norm3, layout=self.layout))
+                   if self.v_fuse or self.layout == "f_f"
+                   else F.relu(self.norm3(x_norm3)))
         x_lin = self.pool3(x_pool3)
         x_out = self.linear(x_lin, setup="conv").view(-1, self.num_classes)
         tape = {
@@ -387,6 +464,7 @@ class Conv_Flexfuse(nn.Module):
             },
         }
         return x_out, tape
+
     def get_weight_pack(self):
         return {
             "blocks": [
@@ -414,6 +492,7 @@ class Conv_Flexfuse(nn.Module):
                 "linb": getattr(self.linear, "bias", None),
             },
         }
+
     def pack_recovered_weights(self, tensors_all):
         """
         用于 ReparamModule 场景。
@@ -440,6 +519,7 @@ class Conv_Flexfuse(nn.Module):
                 "linb": lin_b,
             },
         }
+
     def collect_ordered_grads(self, d_weights_list, dlin_w, dlin_b):
         grads = []
         for dw in d_weights_list:
@@ -449,6 +529,9 @@ class Conv_Flexfuse(nn.Module):
             ])
         grads.extend([dlin_w, dlin_b])
         return grads
+
+    # Ordinary first/double backward and their compact-view helpers.
+
     def _active_fuse_range(self, fuse_mask_list):
         if fuse_mask_list is None:
             return None
@@ -460,6 +543,7 @@ class Conv_Flexfuse(nn.Module):
         end = start + bwd_Fuse
         assert fuse_mask_list[start:end] == [1] * bwd_Fuse, "fuse_mask_list must keep active branches contiguous"
         return start, end, Fuse
+
     def _split_tensor_by_fuse(self, p, active_range, cache=None, batch=False):
         if p is None or active_range is None:
             return p
@@ -479,6 +563,7 @@ class Conv_Flexfuse(nn.Module):
             import weakref
             cache[key] = (weakref.ref(p), out)
         return out
+
     def _split_saved_for_double_bwd(self, tape, d_activates_list, d_head_tensors, fuse_mask_list):
         """
         first-bwd 必须用完整 Fuse 算 dW；
@@ -499,6 +584,7 @@ class Conv_Flexfuse(nn.Module):
         head["x_out"] = self._split_tensor_by_fuse(head["x_out"], active_range, cache, batch=True)
         d_head_tensors["dx_out"] = self._split_tensor_by_fuse(
             d_head_tensors["dx_out"], active_range, cache, batch=True)
+
     def _convblock_first_bwd(self, block, weights, grad_output, Fuse):
         dx_conv, dx_norm, dx_pool, dconv_w, dconv_b, dnorm_w, dnorm_b = ConvBlock_bwd1_2(
             block["x_conv"],
@@ -520,6 +606,7 @@ class Conv_Flexfuse(nn.Module):
             "dnormb": dnorm_b,
         }
         return dx_conv, d_acts, d_w
+
     def run_first_bwd(self, tape, target, Fuse=1, weights=None, fuse_mask_list=None):
         """
         返回：
@@ -539,13 +626,18 @@ class Conv_Flexfuse(nn.Module):
         active_range = self._active_fuse_range(fuse_mask_list)
         split_cache = {} if active_range is not None else None
         dx_out = crossEntropy_bwd(x_out, target, Fuse)
-        dx_lin, dlin_w, dlin_b = linerFused_bwd(
-            x_lin,
-            weights["head"]["linw"],
-            grad_output=dx_out,
-            Fuse=Fuse, layout=self.layout,
-        )
-        dx_lin = dx_lin.view_as(x_lin)
+        if self.layout == "f_f":
+            dx_lin, dlin_w, dlin_b = grouped_linear_bwd(
+                x_lin, weights["head"]["linw"], grad_output=dx_out,
+                Fuse=Fuse, setup="conv")
+        else:
+            dx_lin, dlin_w, dlin_b = linerFused_bwd(
+                x_lin,
+                weights["head"]["linw"],
+                grad_output=dx_out,
+                Fuse=Fuse, layout=self.layout,
+            )
+        dx_lin = dx_lin.reshape_as(x_lin)
         # 与原始 Distill 相同：Linear Backward 后就切 head，而不是等整段 First Backward 结束。
         if active_range is not None:
             head["x_lin"] = self._split_tensor_by_fuse(x_lin, active_range, split_cache)
@@ -628,6 +720,7 @@ class Conv_Flexfuse(nn.Module):
             dlin_b,
         )
         return d_head_tensors, d_activates_list, d_weights_list, d_weights_list_all
+
     def pack_recovered_dd(self, dd_tensors_all, tape=None, x=None):
         """
         dd_tensors_all 来自：
@@ -669,6 +762,7 @@ class Conv_Flexfuse(nn.Module):
         if x is not None:
             dd_head_tensors["ddx_conv"] = torch.zeros_like(x)
         return dd_head_tensors, dd_weights_list
+
     @torch.no_grad()
     def run_double_bwd(
         self,
@@ -796,15 +890,20 @@ class Conv_Flexfuse(nn.Module):
         # ------------------------------------------------------------
         # 2. head double-bwd
         # -----------------------------------------------------------
-        ddx_out, dx_lin_d2, _ = linearFused_double_bwd(
-            x_lin,
-            weights["head"]["linw"],
-            dx_out,
-            ddx_lin,
-            ddlin_w,
-            ddlin_b,
-            Fuse, layout=self.layout,
-        )
+        if self.layout == "f_f":
+            ddx_out, dx_lin_d2, _ = grouped_linear_double_bwd(
+                x_lin, weights["head"]["linw"], dx_out, ddx_lin,
+                ddlin_w, ddlin_b, Fuse, setup="conv")
+        else:
+            ddx_out, dx_lin_d2, _ = linearFused_double_bwd(
+                x_lin,
+                weights["head"]["linw"],
+                dx_out,
+                ddx_lin,
+                ddlin_w,
+                ddlin_b,
+                Fuse, layout=self.layout,
+            )
         del dx_out, ddx_lin, ddlin_w, ddlin_b, _
         dx_out_d1 = crossEntropy_double_bwd(x_out, ddx_out, Fuse)
         return {
@@ -848,12 +947,17 @@ class Conv_Flexfuse(nn.Module):
         dx_out_d1 = bwd2_1_activations.pop("dx_out_d1")
         dx_lin_d2 = bwd2_1_activations.pop("dx_lin_d2")
         d2_cache = bwd2_1_activations.pop("blocks")
-        dx_lin_d1, _, _ = linerFused_bwd(
-            x_lin,
-            weights["head"]["linw"],
-            grad_output=dx_out_d1,
-            Fuse=Fuse, layout=self.layout,
-        )
+        if self.layout == "f_f":
+            dx_lin_d1, _, _ = grouped_linear_bwd(
+                x_lin, weights["head"]["linw"], grad_output=dx_out_d1,
+                Fuse=Fuse, setup="conv")
+        else:
+            dx_lin_d1, _, _ = linerFused_bwd(
+                x_lin,
+                weights["head"]["linw"],
+                grad_output=dx_out_d1,
+                Fuse=Fuse, layout=self.layout,
+            )
         del _
         dx_lin_d1 = dx_lin_d1.reshape(x_lin.shape)
         dx_lin_d1 += dx_lin_d2.reshape(x_lin.shape)  # 与原始 Distill 的原地相加一致
@@ -869,20 +973,26 @@ class Conv_Flexfuse(nn.Module):
             b = blocks[idx]
             w = weights["blocks"][idx]
             c = d2_cache[idx]
-            g, _, _, _, _ = ConvBlock_bwd2_1(
-                b["x_conv"],
-                b["x_norm"],
-                b["x_pool"],
-                w["convw"],
-                w["normw"],
-                g,
-                c["dx_norm_d2"],
-                c["dxconv_d2"],
-                Fuse=Fuse, v_fuse=self.v_fuse, layout=self.layout, use_tc=self.use_tc,
+            # Keep the ordinary backward and its correction as separate steps.
+            # Norm/ReLU still use the requested v_fuse; the final Conv input
+            # correction is never passed into a Conv kernel epilogue.
+            dx_pool = avgPool_bwd(b["x_pool"], grad_output=g)
+            del g
+            dx_norm, _, _ = insNormNRelu_bwd(
+                b["x_norm"], w["normw"], b["x_pool"],
+                grad_output=dx_pool, v_fuse=self.v_fuse, layout=self.layout,
             )
+            del dx_pool, _
+            dx_norm.add_(c["dx_norm_d2"])
+            g, _, _ = conv_bwd(
+                b["x_conv"], w["convw"], grad_output=dx_norm,
+                groups=Fuse, layout=self.layout, use_tc=self.use_tc,
+            )
+            del dx_norm, _
+            g.add_(c["dxconv_d2"])
             blocks[idx] = None
             d2_cache[idx] = None
-            del b, w, c, _
+            del b, w, c
         return g
 
     def _add_bwd2_1_correction(self, grad, correction, active_range):
@@ -896,101 +1006,884 @@ class Conv_Flexfuse(nn.Module):
         if right:
             grad.narrow(dim, end * width, right).add_(correction.narrow(dim, left, right))
 
-    @torch.no_grad()
-    def run_fused_bwd(self, tape, target, bwd2_1_activations, fuse_mask_list, weights=None):
-        """Run first-bwd and bwd2-1 in one grouped backward traversal.
+    # Persistent Stage2+4, Stage1+3, allocation and final drain.
 
-        The caller packs forward activations and weights in mask order: 1 uses
-        the current first-bwd job and 0 uses the earlier bwd2-1 job. Pack the
-        tape along channels (axis 1) for b_f or batch (axis 0) for f_f;
-        logits always use axis 0. Pack
-        each parameter along axis 0. Jobs must share batch size, per-lane
-        shapes, and v_fuse. Only the contiguous 1 lanes have targets.
+    def configure_conv24(self, module="networks.grouped_kernels.flexconv24", *,
+                         algorithm="auto", precision=None, dx_schedule=None,
+                         dw_schedule=None, large_batch_tc=None, validate=True):
+        """Configure this model's Conv24 entry; ordinary forward/bwd is unaffected.
 
-        Pass the state returned by run_double_bwd for the 0 lanes in
-        their mask order. This call consumes that state and compacts tape to
-        the 1 lanes for explicit double backward. Caller-held references to
-        the source tensors must be dropped separately. Returns the four
-        first-bwd results for the 1 lanes and the input gradient for the 0 lanes.
+        Call once to override the defaults. Direct construction needs no setup:
+        the first native Stage24 call loads the default module lazily. Configuration
+        and route records belong to this instance, including the reference subclass
+        used by main's optimized self-test.
         """
-        mask = list(fuse_mask_list)
-        if any(lane not in (0, 1) for lane in mask) or 0 not in mask or 1 not in mask:
-            raise ValueError("run_fused_bwd requires both first-bwd (1) and bwd2-1 (0) lanes")
-        active_range = self._active_fuse_range(mask)
-        start, end, Fuse = active_range
-        if weights is None:
-            weights = self.get_weight_pack()
-        blocks = tape["blocks"]
-        head = tape["head"]
-        split_cache = {}
-        d_activates_list = [None] * len(blocks)
-        d_weights_list = [None] * len(blocks)
+        import importlib
+        backend = importlib.import_module(module) if isinstance(module, str) else module
+        entry = getattr(backend, "flex_conv24", None)
+        describe = getattr(backend, "describe_route", None)
+        if not callable(entry) or not callable(describe):
+            raise ImportError('Conv24 requires flex_conv24 and describe_route from the selected module')
+        self._conv24_entry, self._conv24_describe = entry, describe
+        self._conv24_options = dict(algorithm=algorithm, precision=precision,
+            dx_schedule=dx_schedule, dw_schedule=dw_schedule, large_batch_tc=large_batch_tc)
+        self._conv24_validate = bool(validate)
+        self._conv24_routes, self._conv24_calls = {}, 0
+        return self
 
-        x_lin = head["x_lin"]
-        head["x_out"] = self._split_tensor_by_fuse(
-            head["x_out"], active_range, split_cache, batch=True)
-        dx_out = crossEntropy_bwd(head["x_out"], target, end - start)
-        old_dx_out = bwd2_1_activations.pop("dx_out_d1")
-        rows_per_lane = dx_out.shape[0] // (end - start)
-        left = start * rows_per_lane
-        fused_dx_out = torch.cat((old_dx_out[:left], dx_out, old_dx_out[left:]), dim=0)
-        del old_dx_out
-        g, dlin_w, dlin_b = linerFused_bwd(
-            x_lin, weights["head"]["linw"], grad_output=fused_dx_out, Fuse=Fuse, layout=self.layout)
-        del fused_dx_out
-        g = g.reshape_as(x_lin)
-        old_dx_lin = bwd2_1_activations.pop("dx_lin_d2")
-        old_shape = list(x_lin.shape)
-        dim = 0 if self.layout == "f_f" else 1
-        old_shape[dim] = x_lin.shape[dim] // Fuse * (Fuse - (end - start))
-        self._add_bwd2_1_correction(g, old_dx_lin.reshape(old_shape), active_range)
-        del old_dx_lin
-        head["x_lin"] = self._split_tensor_by_fuse(x_lin, active_range, split_cache)
-        del x_lin
-        dlin_w = self._split_tensor_by_fuse(dlin_w, active_range, batch=True)
-        dlin_b = self._split_tensor_by_fuse(dlin_b, active_range, batch=True)
+    def conv24_route_info(self):
+        """Return this model's first-call route records without loading a kernel."""
+        return [dict(record) for record in getattr(self, '_conv24_routes', {}).values()]
 
-        old_blocks = bwd2_1_activations.pop("blocks")
-        for idx in reversed(range(len(blocks))):
-            block = blocks[idx]
-            w = weights["blocks"][idx]
-            old_block = old_blocks[idx]
-            dx_pool = avgPool_bwd(block["x_pool"], grad_output=g)
-            del g
-            dx_norm, dnorm_w, dnorm_b = insNormNRelu_bwd(
-                block["x_norm"], w["normw"], block["x_pool"],
-                grad_output=dx_pool, v_fuse=self.v_fuse, layout=self.layout)
-            self._add_bwd2_1_correction(dx_norm, old_block.pop("dx_norm_d2"), active_range)
-            for key in ("x_norm", "x_pool"):
-                block[key] = self._split_tensor_by_fuse(block[key], active_range, split_cache)
-            dx_pool = self._split_tensor_by_fuse(dx_pool, active_range, split_cache)
+    @torch.no_grad()
+    def _conv24(self, primal_x, weight, grad_output, *, Fuse,
+                out_grad_input, out_grad_weight, out_grad_bias,
+                stride=1, padding=1, dilation=1, use_tc=None,
+                input_group_range=None, weight_group_range=None):
+        """Write Conv24 into the model's FF buffers through group-first views."""
+        if self.layout != 'f_f':
+            raise ValueError('Conv24 requires layout=f_f')
+        _groups(primal_x, Fuse)
+        if getattr(self, '_conv24_entry', None) is None:
+            self.configure_conv24()
+        config = self._conv24_options
+        precision = config['precision']
+        if use_tc is None:
+            use_tc = self.use_tc
+        if not use_tc and precision not in (None, 'ieee'):
+            raise ValueError('use_tc=False conflicts with a non-IEEE Conv backward precision')
+        # Preserve each tensor's tail shape; flex_conv24 owns complete validation.
+        x, w, go, dx, dw, db = (
+            None if t is None else t.view(Fuse, -1, *t.shape[1:])
+            for t in (primal_x, weight, grad_output,
+                      out_grad_input, out_grad_weight, out_grad_bias))
+        effective_tc = use_tc and precision != 'ieee'
+        options = dict(config, stride=stride, padding=padding, dilation=dilation,
+                       groups=Fuse, tensor_core=effective_tc)
+        if input_group_range is not None:
+            options['input_group_range'] = input_group_range
+        if weight_group_range is not None:
+            options['weight_group_range'] = weight_group_range
+        route_key = (tuple(x.shape), tuple(w.shape), primal_x.device,
+                     _pair(stride), _pair(padding), _pair(dilation), effective_tc,
+                     precision, config['algorithm'], config['dx_schedule'],
+                     config['dw_schedule'], config['large_batch_tc'],
+                     input_group_range, weight_group_range)
+        if route_key not in self._conv24_routes:
+            route = self._conv24_describe(x, w, go, **options)
+            self._conv24_routes[route_key] = {
+                "input": tuple(x.shape), "out_channels": w.shape[1],
+                "requested": config['algorithm'], "default_selection_first_call": route['algorithm'],
+                "tensor_core": effective_tc, "precision": precision,
+                "dx_schedule": config['dx_schedule'], "dw_schedule": config['dw_schedule'],
+                "io_mode": route['io_mode'], "correction": "external",
+                "input_group_range": input_group_range,
+                "weight_group_range": weight_group_range,
+                "selection_basis": "existing provider rules; compute only requested group ranges"}
+        self._conv24_entry(x, w, go, **options, out_grad_input=dx, out_grad_weight=dw,
+                          out_grad_bias=db, validate=self._conv24_validate)
+        self._conv24_calls += 1
 
-            g, dconv_w, dconv_b = conv_bwd(
-                block["x_conv"], w["convw"], grad_output=dx_norm, groups=Fuse, layout=self.layout, use_tc=self.use_tc)
-            self._add_bwd2_1_correction(g, old_block.pop("dxconv_d2"), active_range)
-            old_blocks[idx] = None
-            del old_block
-            dx_norm = self._split_tensor_by_fuse(dx_norm, active_range, split_cache)
-            block["x_conv"] = self._split_tensor_by_fuse(
-                block["x_conv"], active_range, split_cache)
-            d_activates_list[idx] = {
-                "dx_norm": dx_norm,
-                "dx_pool": dx_pool,
-            }
-            d_weights_list[idx] = {
-                "dconvw": self._split_tensor_by_fuse(dconv_w, active_range, batch=True),
-                "dconvb": self._split_tensor_by_fuse(dconv_b, active_range, batch=True),
-                "dnormw": self._split_tensor_by_fuse(dnorm_w, active_range, batch=True),
-                "dnormb": self._split_tensor_by_fuse(dnorm_b, active_range, batch=True),
-            }
-            del dx_norm, dconv_w, dconv_b, dnorm_w, dnorm_b
+    @torch.no_grad()
+    def run_fused_bwd(self, workspace, target, fuse_mask_list, weights=None, *, ops):
+        """Stage 2+4 into persistent FF buffers, without primal packing/compact.
 
-        # The old lanes are the complement of the contiguous first-bwd range.
-        width = g.shape[dim] // Fuse
-        old_dx_input = torch.cat((g.narrow(dim, 0, start * width),
-                                  g.narrow(dim, end * width, (Fuse - end) * width)), dim=dim)
-        d_weights_list_all = self.collect_ordered_grads(d_weights_list, dlin_w, dlin_b)
-        return {"dx_out": dx_out}, d_activates_list, d_weights_list, d_weights_list_all, old_dx_input
+        Requires the matching Stage 1+3 on this workspace first. Outputs keep
+        the original five-item structure, but contain borrowed views. Consume
+        old input gradients and matching-loss parameter gradients before the
+        next Stage 2+4 overwrites their buffers. No hidden reference fallback.
+        Native Conv24 writes parameter gradients only for the new cohort and
+        first-layer input gradients only for the old cohort. The unused
+        internal buffer ranges are deliberately left untouched.
+        """
+        ws = workspace
+        self._check_workspace(ws)
+        r = ws._check_phase("ready24", fuse_mask_list)
+        self._check_fused_ops(ops, ("ce_bwd", "linear_bwd", "pool_bwd", "norm_bwd"))
+        if not hasattr(ops, 'conv_bwd'):
+            raise TypeError('Fusion provider must expose conv_bwd (None selects model-owned Conv24)')
+        conv_bwd = ops.conv_bwd
+        conv_add = False
+        native_conv24 = conv_bwd is None
+        if conv_bwd is None:
+            conv_bwd = self._conv24
+        else:
+            if not callable(conv_bwd):
+                raise TypeError('Fusion provider conv_bwd must be callable or None')
+            conv_add = bool(getattr(ops, "supports_conv_bwd_add", False))
+        weights = ws.validate_weights(self.get_weight_pack() if weights is None else weights)
+        if (tuple(target.shape) != (r.new_count * ws.batch_size,)
+                or target.device != ws.device or target.dtype != torch.long
+                or not target.is_contiguous()):
+            raise ValueError("target must be contiguous int64 [new_groups*B] on the workspace device")
+        if ws._touches_workspace(target):
+            raise ValueError("target may not alias workspace outputs")
+        v, head = ws._views[r.mask], ws.tape["head"]
+        c = v["corrections"]
+        ws.phase = "running24"
+        try:
+            ops.ce_bwd(v["new_tape"]["head"]["x_out"], target,
+                       Fuse=r.new_count, out=v["new_state"]["dx_out"])
+            # Small head assembly remains a copy; there is no full-logit cat.
+            v["old_state"]["dx_out"].copy_(c["dx_out_d1"])
+            ops.linear_bwd(head["x_lin"], weights["head"]["linw"], ws.d_bwd_state["dx_out"],
+                Fuse=ws.fuse, out_grad_input=ws.grad_linear_input,
+                out_grad_weight=ws.dlin_w, out_grad_bias=ws.dlin_b)
+            v["old_grad_lin"].add_(c["dx_lin_d2"])
+            g = ws.grad_linear_input
+            for i in (2, 1, 0):
+                p, w, da, dw = ws.tape["blocks"][i], weights["blocks"][i], ws.d_activates_list[i], ws.d_weights_list[i]
+                ops.pool_bwd(p["x_pool"], g, out=da["dx_pool"], kernel_size=2, stride=2)
+                norm_add = bool(getattr(ops, "supports_norm_bwd_add", False))
+                norm_options = ({"add_dx": c["blocks"][i]["dx_norm_d2"],
+                                 "add_dx_group_start": r.old_start} if norm_add else {})
+                ops.norm_bwd(p["x_norm"], w["normw"], p["x_pool"], da["dx_pool"],
+                    Fuse=ws.fuse, eps=ws.eps[i], out_grad_input=da["dx_norm"],
+                    out_grad_weight=dw["dnormw"], out_grad_bias=dw["dnormb"], **norm_options)
+                if not norm_add:
+                    v["old_acts"][i]["dx_norm"].add_(c["blocks"][i]["dx_norm_d2"])
+                conv_options = ({"add_dx": c["blocks"][i]["dxconv_d2"],
+                                 "add_dx_group_start": r.old_start} if conv_add else {})
+                if native_conv24:
+                    # Stage4 only needs input gradients. Stage2 needs parameter
+                    # gradients, but its first-layer input gradient has no consumer.
+                    conv_options['weight_group_range'] = (r.new_start, r.new_start + r.new_count)
+                    if i == 0:
+                        conv_options['input_group_range'] = (r.old_start, r.old_start + r.old_count)
+                conv_bwd(p["x_conv"], w["convw"], da["dx_norm"],
+                    Fuse=ws.fuse, out_grad_input=ws.grad_inputs[i],
+                    out_grad_weight=dw["dconvw"], out_grad_bias=dw["dconvb"],
+                    stride=1, padding=1, dilation=1, use_tc=self.use_tc, **conv_options)
+                if not conv_add:
+                    v["old_grad_inputs"][i].add_(c["blocks"][i]["dxconv_d2"])
+                g = ws.grad_inputs[i]
+        except Exception:
+            ws.phase = "poisoned"
+            raise
+        ws._last_bwd_mask = r.mask
+        ws.next_mask = tuple(1 - flag for flag in r.mask)
+        ws._pending_mask = None
+        ws.phase = "ready13"
+        ws.generation += 1
+        return v["new_state"], v["new_acts"], v["new_dw"], v["new_params"], v["old_dx"]
+
+    @torch.no_grad()
+    def run_fused_fwd_double_bwd(
+        self, x_fwd, workspace, dd_tensors_all, fuse_mask_list, weights=None,
+        *, ops, ggI=None,
+    ):
+        """Stage 1+3 with permanent primal slots and separate old tangent scratch.
+
+        x_fwd is compact new-cohort input, NOT the earlier mixed [x,ggI]
+        tensor. Write augmentation directly into workspace.new_input(mask)
+        to avoid its snapshot copy. ggI is compact old input tangent or None
+        for zero. dd_tensors_all follows the unchanged recover_params order.
+        Returns (new_logits_view, permanent_full_tape, old_correction_views).
+        Ops must write designated outputs and preserve old primal slots.
+        """
+        ws = workspace
+        self._check_workspace(ws)
+        r = ws._check_phase("ready13", fuse_mask_list)
+        self._check_fused_ops(ops, ("conv13", "norm13", "pool13", "linear13", "ce_double_bwd"))
+        weights = ws.validate_weights(self.get_weight_pack() if weights is None else weights)
+        v = ws._views[r.mask]
+        target_input = v["new_tape"]["blocks"][0]["x_conv"]
+        t = v["tangent"]
+        initial_tangent = t["blocks"][0]["x_conv"]
+        ws._check_source(x_fwd, target_input, "x_fwd", allowed_view=target_input)
+        if ggI is not None:
+            ws._check_source(ggI, initial_tangent, "ggI", allowed_view=initial_tangent)
+        if dd_tensors_all is None or len(dd_tensors_all) != 14:
+            raise ValueError("dd_tensors_all must contain 14 parameter seeds, allowing None")
+        # Validate all seeds before any output is touched; seed shapes follow the
+        # original recover_params convention (group-major first dimension).
+        parameter_list = [w[k] for w in weights["blocks"] for k in ("convw", "convb", "normw", "normb")]
+        parameter_list.extend((weights["head"]["linw"], weights["head"]["linb"]))
+        for i, (seed, weight) in enumerate(zip(dd_tensors_all, parameter_list)):
+            if seed is not None:
+                if weight is None:
+                    raise ValueError(f"dd seed {i} supplied for a missing parameter")
+                expected = ws._group_view(weight, r.old_start, r.old_count)
+                ws._check_source(seed, expected, f"dd seed {i}")
+                if not seed.is_contiguous():
+                    raise ValueError(f"dd seed {i}: require contiguous compact group-major data")
+        dd_head, dd_blocks = self.pack_recovered_dd(dd_tensors_all)
+        c = v["corrections"]
+        zero_initial_tangent = ggI is None and bool(getattr(ops, 'supports_conv13_zero_tangent', False))
+        ws.phase = "running13"
+        try:
+            _copy_unless_same(target_input, x_fwd)
+            if ggI is None:
+                if not zero_initial_tangent:
+                    initial_tangent.zero_()
+            else:
+                _copy_unless_same(initial_tangent, ggI)
+            for i in range(3):
+                p, ti = ws.tape["blocks"][i], t["blocks"][i]
+                w, dd, old_da = weights["blocks"][i], dd_blocks[i], v["old_acts"][i]
+                conv_options = {'tangent_is_zero': True} if i == 0 and zero_initial_tangent else {}
+                ops.conv13(p["x_conv"], ti["x_conv"], w["convw"], w["convb"],
+                    old_grad_output=old_da["dx_norm"], dd_weight=dd["ddconvw"], dd_bias=dd["ddconvb"],
+                    fuse_mask_list=r.mask, out_primal=p["x_norm"], out_tangent=ti["x_norm"],
+                    out_correction=c["blocks"][i]["dxconv_d2"],
+                    stride=1, padding=1, dilation=1, use_tc=self.use_tc, **conv_options)
+                ops.norm13(p["x_norm"], ti["x_norm"], w["normw"], w["normb"],
+                    old_x_pool=v["old_tape"]["blocks"][i]["x_pool"], old_dx_pool=old_da["dx_pool"],
+                    dd_weight=dd["ddnormw"], dd_bias=dd["ddnormb"], fuse_mask_list=r.mask,
+                    eps=ws.eps[i], out_primal=p["x_pool"], out_tangent=ti["x_pool"],
+                    out_correction=c["blocks"][i]["dx_norm_d2"])
+                po = ws.tape["blocks"][i + 1]["x_conv"] if i < 2 else ws.tape["head"]["x_lin"]
+                to = t["blocks"][i + 1]["x_conv"] if i < 2 else t["head"]["x_lin"]
+                ops.pool13(p["x_pool"], ti["x_pool"], fuse_mask_list=r.mask,
+                           out_primal=po, out_tangent=to, kernel_size=2, stride=2)
+            hp, ht, hw = ws.tape["head"], t["head"], weights["head"]
+            ops.linear13(hp["x_lin"], ht["x_lin"], hw["linw"], hw["linb"],
+                old_grad_output=v["old_state"]["dx_out"],
+                dd_weight=dd_head["ddlinw"], dd_bias=dd_head["ddlinb"], fuse_mask_list=r.mask,
+                out_primal=hp["x_out"], out_tangent=ht["x_out"], out_correction=c["dx_lin_d2"])
+            ops.ce_double_bwd(v["old_tape"]["head"]["x_out"], ht["x_out"],
+                              Fuse=r.old_count, out=c["dx_out_d1"])
+        except Exception:
+            ws.phase = "poisoned"
+            raise
+        ws.phase, ws._pending_mask = "ready24", r.mask
+        return v["new_tape"]["head"]["x_out"], ws.tape, c
+
+    def allocate_fused_workspace(self, batch_size, weights=None, split_at=None):
+        """Allocate fixed FF buffers once; seed the initial old cohort once."""
+        return self._FusedWorkspace(self, batch_size, weights, split_at)
+
+    @torch.no_grad()
+    def run_fused_drain(self, workspace, dd_tensors_all, active_mask, weights=None):
+        """Finish the final live cohort's Stage 3+4 without a dummy new task.
+
+        active_mask contains 1 for the remaining cohort, unlike the next13
+        role mask where those same lanes are 0. Exported metadata is copied;
+        tensor data remains borrowed until this method finishes. The ordinary
+        double-backward implementation may pop/clear its metadata safely.
+        Consume the returned input gradient before resetting/reusing storage.
+        """
+        ws = workspace
+        self._check_workspace(ws)
+        r = ws._roles(active_mask)
+        if (ws.phase != "ready13"
+                or r.mask != tuple(1 - value for value in ws.next_mask)):
+            raise RuntimeError("Drain requires the live Stage 2 cohort in ready13")
+        weights = ws.validate_weights(self.get_weight_pack() if weights is None else weights)
+        compact_weights = self.weight_pack_view(weights, r.new_start, r.new_count, ws.fuse)
+        if dd_tensors_all is None or len(dd_tensors_all) != 14:
+            raise ValueError("Drain requires 14 matching seeds, allowing None")
+        for index, (seed, weight) in enumerate(zip(dd_tensors_all, self.ordered_weight_tensors(compact_weights))):
+            if seed is not None:
+                if weight is None:
+                    raise ValueError(f"Drain seed {index} supplied for a missing parameter")
+                ws._check_source(seed, weight, f"Drain seed {index}")
+                if not seed.is_contiguous():
+                    raise ValueError(f"Drain seed {index} must be contiguous")
+        tape = ws.active_tape(r.mask)
+        # seed_old also supplies a valid D1 state, even before the first24 has
+        # populated parameter gradients. The final drain does not need dW.
+        old = ws._views[ws.next_mask]
+        head = dict(old["old_state"])
+        acts = [dict(value) for value in old["old_acts"]]
+        ws.phase = "running_drain"
+        try:
+            dx = self.run_double_bwd_full(
+                tape, acts, Fuse=r.new_count, weights=compact_weights,
+                dd_tensors_all=dd_tensors_all, d_bwd_state=head)
+        except Exception:
+            ws.phase = "poisoned"
+            raise
+        ws.phase = "drained"
+        ws.next_mask = None
+        ws._pending_mask = None
+        ws._last_bwd_mask = None
+        return dx
+
+    # Parameter views and their order belong to this model.
+
+    @staticmethod
+    def weight_pack_view(weights, start, count, total):
+        """Return compact group-major weight views; neither reorder nor copy data.
+
+        Conv/Norm and flat or explicit-group Linear weights all group on axis 0.
+        A view borrows the full allocation; the owner must keep live groups' values
+        unchanged until the corresponding Stage 4/drain completes.
+        """
+        if (any(not isinstance(value, int) or isinstance(value, bool)
+                for value in (start, count, total))
+                or total < 1 or count < 1 or start < 0 or start + count > total):
+            raise ValueError("Require integer 0 <= start, 0 < count and start+count <= total")
+        if len(weights["blocks"]) != 3:
+            raise ValueError("Expected exactly three ConvNet blocks")
+        def select(tensor):
+            if tensor is None:
+                return None
+            if tensor.ndim == 0 or tensor.shape[0] % total:
+                raise ValueError("Weight leading dimension must contain total model groups")
+            width = tensor.shape[0] // total
+            return tensor.narrow(0, start * width, count * width)
+        return {"blocks": [{key: select(value) for key, value in block.items()}
+                           for block in weights["blocks"]],
+                "head": {key: select(value) for key, value in weights["head"].items()}}
+
+    @staticmethod
+    def ordered_weight_tensors(weights):
+        """Parameter order shared by matching seeds, original DC and the workspace."""
+        values = [block[key] for block in weights["blocks"]
+                  for key in ("convw", "convb", "normw", "normb")]
+        values.extend(weights["head"][key] for key in ("linw", "linb"))
+        return values
+
+    # Workspace validation and private persistent storage.
+
+    @staticmethod
+    def _check_fused_ops(ops, names):
+        missing = [name for name in names if not callable(getattr(ops, name, None))]
+        if missing:
+            raise TypeError("Missing explicit into-style ops: " + ", ".join(missing))
+
+    def _check_workspace(self, ws):
+        if self is not ws._model or self.layout != "f_f" or int(self.Fuse) != ws.fuse:
+            raise ValueError("Workspace belongs to a different model/configuration")
+
+    class _FusedWorkspace:
+        """Fixed model slots, full-F primal/D1 buffers, compact tangent scratch.
+
+        ``split_at`` fixes the cohort boundary, not the stage role. Allowed masks
+        are 1*split_at+0*(F-split_at) and its complement. Weights must retain the
+        version corresponding to each live cohort; the workspace does not copy
+        or silently reorder weights. Shapes/dtypes/device cannot change in place.
+
+        Bootstrap by ``seed_old`` once. Then call 13,24,13,24 with alternating
+        masks. Use ``active_tape`` / ``active_first_bwd`` to export metadata for
+        an ordinary final drain; these exports share tensor data, not containers.
+        """
+
+        def __init__(self, model, batch_size, weights=None, split_at=None):
+            if model.layout != "f_f":
+                raise ValueError("Persistent fusion requires layout='f_f'")
+            self.fuse = int(model.Fuse)
+            self.batch_size = int(batch_size)
+            self.split_at = self.fuse // 2 if split_at is None else int(split_at)
+            if self.fuse < 2 or self.batch_size < 1 or not 0 < self.split_at < self.fuse:
+                raise ValueError("Need F>=2, batch_size>=1 and 0<split_at<F")
+            weights = model.get_weight_pack() if weights is None else weights
+            self._model = model
+            self._owned = []
+            self._weight_specs = []
+            self.phase = "empty"
+            self.next_mask = None
+            self._pending_mask = None
+            self._last_bwd_mask = None
+            self.generation = 0
+            self.capacity = max(self.split_at, self.fuse - self.split_at)
+            like = weights["head"]["linw"]
+            self.device, self.dtype = like.device, like.dtype
+            self.num_classes = int(model.num_classes)
+            self.eps = tuple(float(getattr(getattr(model, f"norm{i}"), "eps", 1e-5))
+                             for i in (1, 2, 3))
+            if len(weights["blocks"]) != 3:
+                raise ValueError("This ConvNet implementation has exactly three blocks")
+            for i in (1, 2, 3):
+                pool = getattr(model, f"pool{i}")
+                if (getattr(pool, "kernel_size", 2) not in (2, (2, 2))
+                        or getattr(pool, "stride", 2) not in (None, 2, (2, 2))
+                        or getattr(pool, "padding", 0) not in (0, (0, 0))
+                        or getattr(pool, "ceil_mode", False)
+                        or getattr(pool, "divisor_override", None) is not None):
+                    raise ValueError("Persistent path expects AvgPool2d(2, stride=2)")
+
+            n = self.fuse * self.batch_size
+            nt = self.capacity * self.batch_size
+            h, w = map(int, model.im_size)
+            c = int(model.channel)
+            if min(h, w) < 8:
+                raise ValueError("Three 2x2 pools require spatial dimensions >=8")
+            px = self._empty((n, c, h, w))
+            tx = self._empty((nt, c, h, w))
+            blocks, tblocks, dacts, corr, grad_inputs, dweights = [], [], [], [], [], []
+            for i, weight in enumerate(weights["blocks"]):
+                cw = weight["convw"]
+                if cw.ndim != 4 or cw.shape[0] % self.fuse or tuple(cw.shape[1:]) != (c, 3, 3):
+                    raise ValueError("Conv weights must be flat FF [F*Cout,Cin,3,3]")
+                co = cw.shape[0] // self.fuse
+                if tuple(weight["normw"].shape) != (self.fuse * co,):
+                    raise ValueError("Norm weight must be [F*Cout]")
+                for key in ("convb", "normb"):
+                    if weight[key] is not None and tuple(weight[key].shape) != (self.fuse * co,):
+                        raise ValueError(f"{key} must be [F*Cout] or None")
+                blocks.append({"x_conv": px, "x_norm": self._empty((n, co, h, w)),
+                               "x_pool": self._empty((n, co, h, w))})
+                tblocks.append({"x_conv": tx, "x_norm": self._empty((nt, co, h, w)),
+                                "x_pool": self._empty((nt, co, h, w))})
+                dacts.append({"dx_norm": self._empty((n, co, h, w)),
+                              "dx_pool": self._empty((n, co, h, w))})
+                corr.append({"dxconv_d2": self._empty(tuple(tx.shape)),
+                             "dx_norm_d2": self._empty((nt, co, h, w))})
+                grad_inputs.append(self._empty(tuple(px.shape)))
+                dweights.append({
+                    "dconvw": self._parameter_buffer(weight["convw"], f"blocks.{i}.convw"),
+                    "dconvb": self._parameter_buffer(weight["convb"], f"blocks.{i}.convb"),
+                    "dnormw": self._parameter_buffer(weight["normw"], f"blocks.{i}.normw"),
+                    "dnormb": self._parameter_buffer(weight["normb"], f"blocks.{i}.normb"),
+                })
+                c, h, w = co, h // 2, w // 2
+                px, tx = self._empty((n, c, h, w)), self._empty((nt, c, h, w))
+            lw, lb = weights["head"]["linw"], weights["head"]["linb"]
+            if (lw.shape[0] % self.fuse or
+                    lw.numel() != self.fuse * self.num_classes * c * h * w):
+                raise ValueError("Linear weight must have group-major axis 0 and reshape to [F,K,I]")
+            if lb is not None and (lb.shape[0] % self.fuse or lb.numel() != self.fuse * self.num_classes):
+                raise ValueError("Linear bias must have group-major axis 0 and F*K elements")
+            self.tape = {"blocks": blocks, "head": {
+                "x_lin": px, "x_out": self._empty((n, self.num_classes))}}
+            self.tangent = {"blocks": tblocks, "head": {
+                "x_lin": tx, "x_out": self._empty((nt, self.num_classes))}}
+            self.d_activates_list = dacts
+            self.d_bwd_state = {"dx_out": self._empty((n, self.num_classes))}
+            self.d_weights_list = dweights
+            self.dlin_w = self._parameter_buffer(lw, "head.linw")
+            self.dlin_b = self._parameter_buffer(lb, "head.linb")
+            self.grad_inputs = grad_inputs
+            self.grad_linear_input = self._empty(tuple(px.shape))
+            self.corrections = {"blocks": corr,
+                "dx_out_d1": self._empty((nt, self.num_classes)),
+                "dx_lin_d2": self._empty(tuple(tx.shape))}
+            self._roles_by_mask = {}
+            self._views = {}
+            prefix = (1,) * self.split_at + (0,) * (self.fuse - self.split_at)
+            for mask in (prefix, tuple(1 - v for v in prefix)):
+                ns, os = mask.index(1), mask.index(0)
+                nc, oc = sum(mask), self.fuse - sum(mask)
+                r = SimpleNamespace(mask=mask, new_start=ns, new_count=nc,
+                                    old_start=os, old_count=oc)
+                self._roles_by_mask[mask] = r
+                self._views[mask] = self._make_views(r)
+            ranges = sorted((t.data_ptr(), t.data_ptr() + t.numel() * t.element_size())
+                            for t in self._owned)
+            self._range_starts = [a for a, _ in ranges]
+            self._range_ends = [b for _, b in ranges]
+
+        def _empty(self, shape):
+            t = torch.empty(shape, device=self.device, dtype=self.dtype)
+            self._owned.append(t)
+            return t
+
+        def _parameter_buffer(self, tensor, name):
+            if tensor is None:
+                self._weight_specs.append((name, None))
+                return None
+            if (tensor.device != self.device or tensor.dtype != self.dtype
+                    or tensor.shape[0] % self.fuse or not tensor.is_contiguous()):
+                raise ValueError(f"{name}: require contiguous group-major weights on workspace dtype/device")
+            self._weight_specs.append((name, tuple(tensor.shape)))
+            return self._empty(tuple(tensor.shape))
+
+        def _group_view(self, tensor, start, count):
+            if tensor is None:
+                return None
+            width = tensor.shape[0] // self.fuse
+            return tensor.narrow(0, start * width, count * width)
+
+        def _make_views(self, r):
+            new = lambda t: self._group_view(t, r.new_start, r.new_count)
+            old = lambda t: self._group_view(t, r.old_start, r.old_count)
+            compact = lambda t: t.narrow(0, 0, r.old_count * self.batch_size)
+            def tape_view(fn):
+                return {"blocks": [{k: fn(v) for k, v in b.items()} for b in self.tape["blocks"]],
+                        "head": {k: fn(v) for k, v in self.tape["head"].items()}}
+            dw = [{k: new(v) for k, v in b.items()} for b in self.d_weights_list]
+            ordered = [b[k] for b in dw for k in ("dconvw", "dconvb", "dnormw", "dnormb")]
+            ordered.extend((new(self.dlin_w), new(self.dlin_b)))
+            return {"new_tape": tape_view(new), "old_tape": tape_view(old),
+                    "new_state": {"dx_out": new(self.d_bwd_state["dx_out"])},
+                    "old_state": {"dx_out": old(self.d_bwd_state["dx_out"])},
+                    "new_acts": [{k: new(v) for k, v in a.items()} for a in self.d_activates_list],
+                    "old_acts": [{k: old(v) for k, v in a.items()} for a in self.d_activates_list],
+                    "new_dw": dw, "new_params": ordered,
+                    "old_dx": old(self.grad_inputs[0]),
+                    "old_grad_lin": old(self.grad_linear_input),
+                    "old_grad_inputs": [old(v) for v in self.grad_inputs],
+                    "tangent": {"blocks": [{k: compact(v) for k, v in b.items()}
+                                             for b in self.tangent["blocks"]],
+                                "head": {k: compact(v) for k, v in self.tangent["head"].items()}},
+                    "corrections": {"blocks": [{k: compact(v) for k, v in b.items()}
+                                                 for b in self.corrections["blocks"]],
+                        "dx_out_d1": compact(self.corrections["dx_out_d1"]),
+                        "dx_lin_d2": compact(self.corrections["dx_lin_d2"])}}
+
+        def _roles(self, mask):
+            key = tuple(mask)
+            if key not in self._roles_by_mask:
+                raise ValueError("Mask must match the fixed cohort boundary or its complement")
+            return self._roles_by_mask[key]
+
+        def _check_phase(self, phase, mask):
+            r = self._roles(mask)
+            if self.phase != phase:
+                raise RuntimeError(f"Workspace is {self.phase}; expected {phase}")
+            expected = self.next_mask if phase == "ready13" else self._pending_mask
+            if r.mask != expected:
+                raise ValueError(f"Expected mask {expected}, got {r.mask}")
+            return r
+
+        def _touches_workspace(self, value):
+            if value.numel() == 0:
+                return False
+            start = value.data_ptr()
+            extent = 1 + sum((int(n) - 1) * abs(int(s))
+                             for n, s in zip(value.shape, value.stride()))
+            end = start + extent * value.element_size()
+            i = bisect_right(self._range_starts, end - 1) - 1
+            return i >= 0 and self._range_ends[i] > start
+
+        def _check_source(self, value, expected, name, allowed_view=None):
+            _tensor_like(value, expected, name)
+            if (allowed_view is None or not _same_view(value, allowed_view)) and self._touches_workspace(value):
+                raise ValueError(f"{name} aliases live workspace storage; use external data or the authorized input view")
+
+        def validate_weights(self, weights):
+            for path, shape in self._weight_specs:
+                parts = path.split(".")
+                t = weights["blocks"][int(parts[1])][parts[2]] if parts[0] == "blocks" else weights["head"][parts[1]]
+                if shape is None:
+                    if t is not None:
+                        raise ValueError(f"{path}: parameter presence changed")
+                elif (t is None or tuple(t.shape) != shape or t.dtype != self.dtype
+                      or t.device != self.device or not t.is_contiguous()):
+                    raise ValueError(f"{path}: weights no longer match workspace")
+                elif self._touches_workspace(t):
+                    raise ValueError(f"{path}: weights may not alias workspace outputs")
+            return weights
+
+        def new_input(self, fuse_mask_list):
+            """Writable snapshot destination for the next new cohort, only before13."""
+            r = self._check_phase("ready13", fuse_mask_list)
+            return self._views[r.mask]["new_tape"]["blocks"][0]["x_conv"]
+
+        def active_tape(self, fuse_mask_list):
+            """Export fresh containers holding borrowed primal views (e.g. final drain)."""
+            r = self._roles(fuse_mask_list)
+            if self.phase not in ("ready13", "ready24"):
+                raise RuntimeError("No completed primal tape is available in this phase")
+            if self.phase == "ready13" and r.mask != tuple(1 - v for v in self.next_mask):
+                raise RuntimeError("Requested cohort is retired or has no completed primal tape")
+            t = self._views[r.mask]["new_tape"]
+            return {"blocks": [dict(b) for b in t["blocks"]], "head": dict(t["head"])}
+
+        def active_first_bwd(self, fuse_mask_list):
+            """Export the latest Stage2 cohort; data survives until the next24."""
+            r = self._roles(fuse_mask_list)
+            if self.phase != "ready13" or r.mask != self._last_bwd_mask:
+                raise RuntimeError("Requested cohort does not hold the latest completed first backward")
+            v = self._views[r.mask]
+            return (dict(v["new_state"]), [dict(a) for a in v["new_acts"]],
+                    [dict(a) for a in v["new_dw"]], list(v["new_params"]))
+
+        @torch.no_grad()
+        def seed_old(self, old_tape, old_d_activates_list, old_d_bwd_state, *, fuse_mask_list):
+            """Import one compact warmup cohort once; 0 lanes in the upcoming mask.
+
+            Parameter gradients are intentionally not imported: compute the warmup
+            matching dd seeds from the original warmup gradients before discarding
+            them. Subsequent24 calls return parameter gradients from this workspace.
+            """
+            if self.phase != "empty":
+                raise RuntimeError("seed_old is only valid on a new empty workspace")
+            r = self._roles(fuse_mask_list)
+            v = self._views[r.mask]
+            pairs = []
+            if len(old_tape["blocks"]) != 3 or len(old_d_activates_list) != 3:
+                raise ValueError("Warmup state must have exactly three blocks")
+            for i in range(3):
+                for k in ("x_conv", "x_norm", "x_pool"):
+                    pairs.append((v["old_tape"]["blocks"][i][k], old_tape["blocks"][i][k], f"old tape {i}.{k}"))
+                for k in ("dx_norm", "dx_pool"):
+                    pairs.append((v["old_acts"][i][k], old_d_activates_list[i][k], f"old D1 {i}.{k}"))
+            for k in ("x_lin", "x_out"):
+                pairs.append((v["old_tape"]["head"][k], old_tape["head"][k], f"old head {k}"))
+            pairs.append((v["old_state"]["dx_out"], old_d_bwd_state["dx_out"], "old CE D1"))
+            for dst, src, name in pairs:
+                self._check_source(src, dst, name)
+            try:
+                for dst, src, _ in pairs:
+                    dst.copy_(src)
+            except Exception:
+                self.phase = "poisoned"
+                raise
+            self.phase, self.next_mask = "ready13", r.mask
+            # Warmup D1 is valid, but workspace parameter gradients are not yet set.
+            self._last_bwd_mask = None
+
+
+
+        def reset_after_drain(self):
+            """Reuse allocations after an explicitly completed final drain.
+
+            All exported tapes, activations and gradient views from the previous
+            sequence become invalid for use. No storage is allocated or cleared.
+            Live or poisoned workspaces cannot be reset to bypass their lifecycle.
+            The same ordered stream must complete the drain before new writes.
+            """
+            if self.phase != "drained":
+                raise RuntimeError("reset_after_drain requires a successfully drained workspace")
+            self.phase = "empty"
+            self.next_mask = None
+            self._pending_mask = None
+            self._last_bwd_mask = None
+
+    # Resolve existing project layers lazily; reference mode never loads them.
+
+    @staticmethod
+    @lru_cache(maxsize=1)
+    def _project_layers():
+        """Resolve original project layers and bind the ordinary derivative ops once.
+
+        Primitive calls in the model use this module's operator namespace.
+        The reference class does not call this project-only loader.
+        """
+        import importlib
+        modules = {
+            "networks.networks_Fuse": ("GroupedConv2d", "NormActive", "GroupedLinear"),
+            "networks.networks_stateless": (
+                "ConvBlock_bwd1_2", "ConvBlock_double_bwd"),
+            "networks.networks_stateless_basicblock": (
+                "crossEntropy_bwd", "grouped_linear_bwd", "linerFused_bwd",
+                "avgPool_bwd", "insNormNRelu_bwd", "conv_bwd", "conv_double_bwd",
+                "insNormNRelu_double_bwd", "avgPool_double_bwd",
+                "grouped_linear_double_bwd", "linearFused_double_bwd",
+                "crossEntropy_double_bwd"),
+        }
+        for module_name, names in modules.items():
+            module = importlib.import_module(module_name)
+            missing = [name for name in names if not hasattr(module, name)]
+            if missing:
+                raise ImportError(f"{module_name} is missing required project symbols: {missing}")
+            for name in names:
+                globals()[name] = getattr(module, name)
+        return GroupedConv2d, NormActive, GroupedLinear
+
+    # Optional PyTorch reference implementation for main correctness checks.
+
+    @staticmethod
+    def torch_forward_from_pack(x, weights, Fuse, eps_tuple=(1e-5, 1e-5, 1e-5),
+                                return_tape=False):
+        """Differentiable FF Conv/IN/ReLU/AvgPool/Linear reference, without project kernels.
+
+        This is an independent PyTorch oracle and a trainable reference forward;
+        it is not an optimized grouped implementation. CE is supplied by the caller.
+        Activations have shape [Fuse*B,C,H,W]. The input is not detached, so DSA and
+        ordinary model training can differentiate through it normally.
+        """
+        batch = _groups(x, Fuse)
+        if x.ndim != 4 or len(weights["blocks"]) != 3 or len(eps_tuple) != 3:
+            raise ValueError("Expected FF NCHW input and three ConvNet blocks/eps values")
+        if any(float(eps) <= 0 for eps in eps_tuple):
+            raise ValueError("InstanceNorm eps must be positive")
+        blocks = []
+        current = x
+        for index, weight in enumerate(weights["blocks"]):
+            convw, convb = weight["convw"], weight["convb"]
+            if convw.ndim != 4 or convw.shape[0] % Fuse:
+                raise ValueError("Reference forward requires flat grouped Conv weights")
+            channels = convw.shape[0] // Fuse
+            parts = []
+            for group in range(Fuse):
+                rows = slice(group * batch, (group + 1) * batch)
+                cols = slice(group * channels, (group + 1) * channels)
+                bias = None if convb is None else convb[cols]
+                parts.append(F.conv2d(current[rows], convw[cols], bias, padding=1))
+            norm_input = torch.cat(parts, dim=0)
+            grouped = norm_input.reshape(Fuse, batch, channels, *norm_input.shape[-2:])
+            centered = grouped - grouped.mean(dim=(-2, -1), keepdim=True)
+            normalized = centered * (centered.square().mean(dim=(-2, -1), keepdim=True)
+                                     + float(eps_tuple[index])).rsqrt()
+            affine = normalized * weight["normw"].reshape(Fuse, 1, channels, 1, 1)
+            if weight["normb"] is not None:
+                affine = affine + weight["normb"].reshape(Fuse, 1, channels, 1, 1)
+            relu = torch.relu(affine).reshape_as(norm_input)
+            blocks.append({"x_conv": current, "x_norm": norm_input, "x_pool": relu})
+            current = F.avg_pool2d(relu, kernel_size=2, stride=2)
+        linw, linb = weights["head"]["linw"], weights["head"]["linb"]
+        features = current[0].numel()
+        if linw.numel() % (Fuse * features):
+            raise ValueError("Invalid Linear weight size for the pooled features")
+        classes = linw.numel() // (Fuse * features)
+        logits = torch.bmm(current.reshape(Fuse, batch, features),
+                           linw.reshape(Fuse, classes, features).transpose(1, 2))
+        if linb is not None:
+            logits = logits + linb.reshape(Fuse, 1, classes)
+        logits = logits.reshape(Fuse * batch, classes)
+        if return_tape:
+            return logits, {"blocks": blocks, "head": {"x_lin": current, "x_out": logits}}
+        return logits
+
+    @classmethod
+    @lru_cache(maxsize=None)
+    def _reference_class(cls):
+        """Build the optional PyTorch oracle lazily for the selected model class.
+
+        One subclass is cached per base class; normal Triton training never builds it.
+        """
+        class _ReferenceConvNet(cls):
+            """Explicit PyTorch correctness model; no project/Triton imports are needed.
+
+            Parameter names, flat storage and registration order match Conv_Flexfuse.
+            Forward supports model training. First backward uses the explicit reference
+            operators. Final double backward recomputes an independent autograd graph.
+            Do not use this implementation's timings to claim grouped-kernel speedup.
+            """
+
+            def __init__(self, channel=3, num_classes=10, net_width=128, net_depth=3,
+                         net_act="relu", net_norm="instancenorm", net_pooling="maxpooling",
+                         im_size=(32, 32), Fuse=2, v_fuse=True, layout="f_f", use_tc=True):
+                nn.Module.__init__(self)
+                if layout != "f_f":
+                    raise ValueError("The explicit reference model supports only layout='f_f'")
+                if not isinstance(Fuse, int) or isinstance(Fuse, bool) or Fuse < 1:
+                    raise ValueError("Fuse must be a positive integer")
+                if min(im_size) < 8 or channel < 1 or num_classes < 1 or net_width < 1:
+                    raise ValueError("Invalid ConvNet dimensions")
+                self.Fuse, self.v_fuse, self.use_tc, self.layout = Fuse, v_fuse, use_tc, layout
+                self.channel, self.im_size = channel, tuple(im_size)
+                self.num_classes, self.net_width = num_classes, net_width
+                # nn.Conv2d owns the same flat parameters; its grouped-BF forward is
+                # intentionally not called by the FF functional reference forward.
+                for index in (1, 2, 3):
+                    input_channels = channel if index == 1 else net_width
+                    setattr(self, f"conv{index}", nn.Conv2d(
+                        input_channels * Fuse, net_width * Fuse, kernel_size=3,
+                        padding=1, groups=Fuse))
+                    setattr(self, f"norm{index}", nn.InstanceNorm2d(net_width * Fuse, affine=True))
+                    setattr(self, f"pool{index}", nn.AvgPool2d(kernel_size=2, stride=2))
+                self.linear = nn.Linear(net_width * (im_size[0] // 8) * (im_size[1] // 8),
+                                        Fuse * num_classes)
+                self._reference_ops = _TorchReferenceOps()
+
+            def forward(self, x):
+                x = x.reshape(-1, self.channel, *self.im_size)
+                eps = tuple(getattr(self, f"norm{index}").eps for index in (1, 2, 3))
+                return self.torch_forward_from_pack(x, self.get_weight_pack(), self.Fuse, eps,
+                                               return_tape=True)
+
+            @torch.no_grad()
+            def run_first_bwd(self, tape, target, Fuse=1, weights=None, fuse_mask_list=None):
+                """Ordinary compact first backward; every model uses mean CE over B."""
+                if fuse_mask_list is not None:
+                    raise ValueError("Reference ordinary first backward requires compact input, without a role mask")
+                weights = self.get_weight_pack() if weights is None else weights
+                ops = self._reference_ops
+                head = tape["head"]
+                dx_out = torch.empty_like(head["x_out"])
+                ops.ce_bwd(head["x_out"], target, Fuse=Fuse, out=dx_out)
+                linw, linb = weights["head"]["linw"], weights["head"]["linb"]
+                dlinw = torch.empty_like(linw)
+                dlinb = None if linb is None else torch.empty_like(linb)
+                g = torch.empty_like(head["x_lin"])
+                ops.linear_bwd(head["x_lin"], linw, dx_out, Fuse=Fuse,
+                               out_grad_input=g, out_grad_weight=dlinw, out_grad_bias=dlinb)
+                acts, dweights = [None] * 3, [None] * 3
+                for index in (2, 1, 0):
+                    block, weight = tape["blocks"][index], weights["blocks"][index]
+                    dx_pool = torch.empty_like(block["x_pool"])
+                    ops.pool_bwd(block["x_pool"], g, out=dx_pool)
+                    dx_norm = torch.empty_like(block["x_norm"])
+                    dnormw = torch.empty_like(weight["normw"])
+                    dnormb = None if weight["normb"] is None else torch.empty_like(weight["normb"])
+                    ops.norm_bwd(block["x_norm"], weight["normw"], block["x_pool"], dx_pool,
+                                 Fuse=Fuse, eps=getattr(self, f"norm{index+1}").eps,
+                                 out_grad_input=dx_norm, out_grad_weight=dnormw, out_grad_bias=dnormb)
+                    g = torch.empty_like(block["x_conv"])
+                    dconvw = torch.empty_like(weight["convw"])
+                    dconvb = None if weight["convb"] is None else torch.empty_like(weight["convb"])
+                    ops.conv_bwd(block["x_conv"], weight["convw"], dx_norm, Fuse=Fuse,
+                                 out_grad_input=g, out_grad_weight=dconvw, out_grad_bias=dconvb,
+                                 use_tc=self.use_tc)
+                    acts[index] = {"dx_norm": dx_norm, "dx_pool": dx_pool}
+                    dweights[index] = {"dconvw": dconvw, "dconvb": dconvb,
+                                       "dnormw": dnormw, "dnormb": dnormb}
+                return ({"dx_out": dx_out}, acts, dweights,
+                        self.collect_ordered_grads(dweights, dlinw, dlinb))
+
+            @torch.no_grad()
+            def run_double_bwd(self, *args, **kwargs):
+                raise NotImplementedError("Use the mixed Stage13 entry or run_double_bwd_full in reference mode")
+
+            @torch.no_grad()
+            def run_double_bwd_full(
+                self, tape, d_activates_list, dd_weights_list=None, d_head_tensors=None,
+                dd_head_tensors=None, Fuse=1, weights=None, dd_tensors_all=None,
+                d_bwd_state=None, weight_tensors_all=None,
+            ):
+                """Independent autograd HVP for prime/drain validation, including None seeds.
+
+                This ConvNet uses hard-label CE. Labels are recovered from its saved
+                logits and D1, where softmax(logits)-B*dx_out is exactly the target
+                one-hot vector mathematically. No additional target tape is required.
+                All derivatives are recomputed at the retained input/weight snapshot.
+                """
+                if d_bwd_state is not None:
+                    if d_head_tensors is not None:
+                        raise ValueError("Pass only one of d_bwd_state and d_head_tensors")
+                    d_head_tensors = d_bwd_state
+                if d_head_tensors is None:
+                    raise ValueError("First-backward state is required")
+                if weight_tensors_all is not None:
+                    if weights is not None:
+                        raise ValueError("Pass only one packed weight representation")
+                    weights = self.pack_recovered_weights(weight_tensors_all)
+                weights = self.get_weight_pack() if weights is None else weights
+                input_tangent = None
+                if dd_tensors_all is not None:
+                    if dd_weights_list is not None or dd_head_tensors is not None:
+                        raise ValueError("Pass either dd_tensors_all or packed dd tensors")
+                else:
+                    if dd_weights_list is None or dd_head_tensors is None:
+                        raise ValueError("Matching parameter seeds are required")
+                    dd_tensors_all = [block[key] for block in dd_weights_list
+                                      for key in ("ddconvw", "ddconvb", "ddnormw", "ddnormb")]
+                    dd_tensors_all.extend(dd_head_tensors[key] for key in ("ddlinw", "ddlinb"))
+                    input_tangent = dd_head_tensors.get("ddx_conv")
+                if len(dd_tensors_all) != 14:
+                    raise ValueError("Expected 14 parameter seeds")
+                saved_logits = tape["head"]["x_out"]
+                batch = _groups(saved_logits, Fuse)
+                saved_dx_out = d_head_tensors["dx_out"]
+                _tensor_like(saved_dx_out, saved_logits, "saved CE first derivative")
+                labels = (torch.softmax(saved_logits, dim=-1) - batch * saved_dx_out).argmax(dim=-1)
+                eps = tuple(getattr(self, f"norm{index}").eps for index in (1, 2, 3))
+                ordinary = self.ordered_weight_tensors(weights)
+                for index, (weight, seed) in enumerate(zip(ordinary, dd_tensors_all)):
+                    if seed is not None:
+                        if weight is None:
+                            raise ValueError(f"Seed {index} supplied for a missing parameter")
+                        _tensor_like(seed, weight, f"Seed {index}")
+                with torch.enable_grad():
+                    x = tape["blocks"][0]["x_conv"].detach().clone().requires_grad_(True)
+                    leaves = [None if weight is None else weight.detach().requires_grad_(True)
+                              for weight in ordinary]
+                    logits = self.torch_forward_from_pack(x, self.pack_recovered_weights(leaves), Fuse, eps)
+                    # Sum independently averaged per-model losses, not mean over F*B.
+                    loss = F.cross_entropy(logits, labels, reduction="sum") / batch
+                    present = [weight for weight in leaves if weight is not None]
+                    gradients = iter(torch.autograd.grad(loss, present, create_graph=True,
+                                                         retain_graph=True, allow_unused=True))
+                    scalar = x.sum() * 0
+                    for weight, seed in zip(leaves, dd_tensors_all):
+                        if weight is None:
+                            continue
+                        grad = next(gradients)
+                        if grad is not None and seed is not None:
+                            scalar = scalar + (grad * seed.detach()).sum()
+                    if input_tangent is not None:
+                        _tensor_like(input_tangent, x, "input tangent")
+                        dx = torch.autograd.grad(loss, x, create_graph=True, retain_graph=True)[0]
+                        scalar = scalar + (dx * input_tangent.detach()).sum()
+                    result = torch.autograd.grad(scalar, x, allow_unused=False)[0]
+                return result.detach()
+
+        return _ReferenceConvNet
 
 
 

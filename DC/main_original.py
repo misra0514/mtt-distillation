@@ -1,5 +1,6 @@
 # 9.23 简单优化了一下原始算法里面的内容。比如计算图不再做大的计算图（loss backward改到里面）
 
+# 12.15 又改回来了. 
 
 
 import os
@@ -44,6 +45,8 @@ def main():
     parser.add_argument('--Fuse', type=int, default=2, help='number of consecutive network checkpoints')
     parser.add_argument('--fuse_mask_list', type=int, nargs='+', default=None, help='all-one fuse mask, e.g. 1 1 1')
     parser.add_argument('--v_fuse', action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument('--use-tc', action=argparse.BooleanOptionalAction, default=True,
+                        help='retain default precision settings. --no-use-tc disables PyTorch TF32')
     parser.add_argument('--use-barrier', dest='use_barrier', action=argparse.BooleanOptionalAction, default=False, help='use explicit cuda.synchronize timing')
     parser.add_argument('--split-fwd-barrier', action=argparse.BooleanOptionalAction, default=False, help='split timing of first-order work and image backward')
     parser.add_argument('--skip_eval', action='store_true', help='skip expensive synthetic dataset evaluation')
@@ -51,6 +54,10 @@ def main():
 
 
     args = parser.parse_args()
+    if not args.use_tc:
+        torch.backends.cudnn.allow_tf32 = False
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.set_float32_matmul_precision('highest')
     # 这个目前就先开着。等到真的训练的时候再说。
     args.skip_eval = True
     if args.AccTest:
@@ -215,7 +222,6 @@ def main():
 
                 ''' update synthetic data '''
                 loss = torch.tensor(0.0).to(args.device)
-                optimizer_img.zero_grad()
 
                 if measured and args.use_barrier:
                     if torch.cuda.is_available():
@@ -245,19 +251,21 @@ def main():
                     loss_syn = criterion(output_syn, lab_syn)
                     gw_syn = torch.autograd.grad(loss_syn, net_parameters, create_graph=True)
 
-                    loss = match_loss(gw_syn, gw_real, args)
+                    loss += match_loss(gw_syn, gw_real, args)
                     if measured and args.use_barrier and args.split_fwd_barrier:
                         if torch.cuda.is_available():
                             torch.cuda.synchronize()
                         fwd_end = time.time()
                         fwd_time += fwd_end - fwd_start
-                        bwd_start = fwd_end
-                    loss.backward()
-                    if measured and args.use_barrier and args.split_fwd_barrier:
-                        if torch.cuda.is_available():
-                            torch.cuda.synchronize()
-                        bwd_end = time.time()
-                        bwd_time += bwd_end - bwd_start
+                optimizer_img.zero_grad()
+                if measured and args.use_barrier and args.split_fwd_barrier:
+                    bwd_start = time.time()
+                loss.backward()
+                if measured and args.use_barrier and args.split_fwd_barrier:
+                    if torch.cuda.is_available():
+                        torch.cuda.synchronize()
+                    bwd_end = time.time()
+                    bwd_time += bwd_end - bwd_start
                 if measured and args.use_barrier:
                     if torch.cuda.is_available():
                         torch.cuda.synchronize()

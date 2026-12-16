@@ -1,0 +1,219 @@
+
+[2026-12-15 20:08:19] CIFAR10 ConvNet ipc=1 batch_real=256 TC=off original repeat=1/2
+CMD: /home/yguo25/anaconda3/envs/t2cu13/bin/python /home/yguo25/MTT/mtt-distillation/DC/main_original.py --method DC --dataset CIFAR10 --model ConvNet --ipc 1 --batch_real 256 --batch_train 256 --init real --num_exp 1 --Iteration 349 --data_path /scratch/yguo25/files/mtt-distillation/dataset --save_path /home/yguo25/MTT/mtt-distillation/DC/idauto_1215200819_584251/results_kp1128jp/dc_5bueyvm7 --skip_eval --use-barrier --no-use-tc
+eval_it_pool:  [0]
+Files already downloaded and verified
+Files already downloaded and verified
+
+================== Exp 0 ==================
+ 
+Hyper-parameters: 
+ {'method': 'DC', 'dataset': 'CIFAR10', 'model': 'ConvNet', 'ipc': 1, 'eval_mode': 'S', 'num_exp': 1, 'num_eval': 20, 'epoch_eval_train': 300, 'Iteration': 349, 'lr_img': 0.1, 'lr_net': 0.01, 'batch_real': 256, 'batch_train': 256, 'init': 'real', 'dsa_strategy': 'None', 'data_path': '/scratch/yguo25/files/mtt-distillation/dataset', 'save_path': '/home/yguo25/MTT/mtt-distillation/DC/idauto_1215200819_584251/results_kp1128jp/dc_5bueyvm7', 'dis_metric': 'ours', 'Fuse': 2, 'fuse_mask_list': None, 'v_fuse': False, 'use_tc': False, 'use_barrier': True, 'split_fwd_barrier': False, 'skip_eval': True, 'AccTest': False, 'outer_loop': 1, 'inner_loop': 1, 'device': 'cuda', 'dsa_param': <utils_dc.ParamDiffAug object at 0x7dc6336c9280>, 'dsa': False}
+Evaluation model pool:  ['ConvNet']
+class c = 0: 5000 real images
+class c = 1: 5000 real images
+class c = 2: 5000 real images
+class c = 3: 5000 real images
+class c = 4: 5000 real images
+class c = 5: 5000 real images
+class c = 6: 5000 real images
+class c = 7: 5000 real images
+class c = 8: 5000 real images
+class c = 9: 5000 real images
+real images channel 0, mean = -0.0000, std = 1.2211
+real images channel 1, mean = -0.0002, std = 1.2211
+real images channel 2, mean = 0.0002, std = 1.3014
+initialize synthetic data from random real images
+[2026-12-15 20:08:31] training begins
+[2026-12-15 20:08:32] iter = 0000, loss = 292.7534
+[2026-12-15 20:08:34] iter = 0010, loss = 267.0783
+[2026-12-15 20:08:36] iter = 0020, loss = 255.8554
+[2026-12-15 20:08:38] iter = 0030, loss = 260.1312
+[2026-12-15 20:08:40] iter = 0040, loss = 241.7407
+[2026-12-15 20:08:42] iter = 0050, loss = 232.3508
+[2026-12-15 20:08:43] iter = 0060, loss = 229.7926
+[2026-12-15 20:08:45] iter = 0070, loss = 219.8129
+[2026-12-15 20:08:47] iter = 0080, loss = 219.4869
+[2026-12-15 20:08:49] iter = 0090, loss = 218.0134
+[2026-12-15 20:08:51] iter = 0100, loss = 219.6277
+[2026-12-15 20:08:53] iter = 0110, loss = 213.2978
+[2026-12-15 20:08:54] iter = 0120, loss = 211.7590
+[2026-12-15 20:08:56] iter = 0130, loss = 207.9568
+[2026-12-15 20:08:58] iter = 0140, loss = 202.2665
+[2026-12-15 20:09:00] iter = 0150, loss = 202.9436
+[2026-12-15 20:09:02] iter = 0160, loss = 202.1352
+[2026-12-15 20:09:04] iter = 0170, loss = 204.1703
+[2026-12-15 20:09:06] iter = 0180, loss = 194.7077
+[2026-12-15 20:09:07] iter = 0190, loss = 196.5536
+[2026-12-15 20:09:09] iter = 0200, loss = 197.1144
+[2026-12-15 20:09:11] iter = 0210, loss = 193.3221
+[2026-12-15 20:09:13] iter = 0220, loss = 197.1438
+[2026-12-15 20:09:15] iter = 0230, loss = 195.1279
+[2026-12-15 20:09:17] iter = 0240, loss = 197.2094
+[2026-12-15 20:09:19] iter = 0250, loss = 195.6972
+[2026-12-15 20:09:20] iter = 0260, loss = 192.9721
+[2026-12-15 20:09:22] iter = 0270, loss = 189.1537
+[2026-12-15 20:09:24] iter = 0280, loss = 191.9529
+[2026-12-15 20:09:26] iter = 0290, loss = 187.8455
+[2026-12-15 20:09:28] iter = 0300, loss = 188.8263
+[2026-12-15 20:09:30] iter = 0310, loss = 192.7888
+[2026-12-15 20:09:32] iter = 0320, loss = 192.9834
+[2026-12-15 20:09:33] iter = 0330, loss = 184.4427
+[2026-12-15 20:09:35] iter = 0340, loss = 189.7913
+[2026-12-15 20:09:37] iter = 0350, loss = 195.4706
+------------TESTING FINISHED-------------
+Kernel time:  63.428985834121704
+峰值cache使用: 1670.0 MB
+峰值tensor使用: 1362.958984375 MB
+Evaluation skipped (skip_eval=True).
+
+GPU_SAMPLE 20:08:19 device=0 own=[] other=[]
+GPU_SAMPLE 20:08:21 device=0 own=[] other=[]
+GPU_SAMPLE 20:08:23 device=0 own=[] other=[]
+GPU_SAMPLE 20:08:25 device=0 own=[] other=[]
+GPU_SAMPLE 20:08:27 device=0 own=[] other=[]
+GPU_SAMPLE 20:08:29 device=0 own=[] other=[]
+GPU_SAMPLE 20:08:31 device=0 own=['1113530'] other=[]
+GPU_SAMPLE 20:08:33 device=0 own=['1113530'] other=[]
+GPU_SAMPLE 20:08:35 device=0 own=['1113530'] other=[]
+GPU_SAMPLE 20:08:37 device=0 own=['1113530'] other=[]
+GPU_SAMPLE 20:08:39 device=0 own=['1113530'] other=[]
+GPU_SAMPLE 20:08:41 device=0 own=['1113530'] other=[]
+GPU_SAMPLE 20:08:43 device=0 own=['1113530'] other=[]
+GPU_SAMPLE 20:08:45 device=0 own=['1113530'] other=[]
+GPU_SAMPLE 20:08:48 device=0 own=['1113530'] other=[]
+GPU_SAMPLE 20:08:50 device=0 own=['1113530'] other=[]
+GPU_SAMPLE 20:08:52 device=0 own=['1113530'] other=[]
+GPU_SAMPLE 20:08:54 device=0 own=['1113530'] other=[]
+GPU_SAMPLE 20:08:56 device=0 own=['1113530'] other=[]
+GPU_SAMPLE 20:08:58 device=0 own=['1113530'] other=[]
+GPU_SAMPLE 20:09:00 device=0 own=['1113530'] other=[]
+GPU_SAMPLE 20:09:02 device=0 own=['1113530'] other=[]
+GPU_SAMPLE 20:09:04 device=0 own=['1113530'] other=[]
+GPU_SAMPLE 20:09:06 device=0 own=['1113530'] other=[]
+GPU_SAMPLE 20:09:08 device=0 own=['1113530'] other=[]
+GPU_SAMPLE 20:09:10 device=0 own=['1113530'] other=[]
+GPU_SAMPLE 20:09:12 device=0 own=['1113530'] other=[]
+GPU_SAMPLE 20:09:14 device=0 own=['1113530'] other=[]
+GPU_SAMPLE 20:09:16 device=0 own=['1113530'] other=[]
+GPU_SAMPLE 20:09:18 device=0 own=['1113530'] other=[]
+GPU_SAMPLE 20:09:20 device=0 own=['1113530'] other=[]
+GPU_SAMPLE 20:09:22 device=0 own=['1113530'] other=[]
+GPU_SAMPLE 20:09:24 device=0 own=['1113530'] other=[]
+GPU_SAMPLE 20:09:26 device=0 own=['1113530'] other=[]
+GPU_SAMPLE 20:09:28 device=0 own=['1113530'] other=[]
+GPU_SAMPLE 20:09:30 device=0 own=['1113530'] other=[]
+GPU_SAMPLE 20:09:32 device=0 own=['1113530'] other=[]
+GPU_SAMPLE 20:09:34 device=0 own=['1113530'] other=[]
+GPU_SAMPLE 20:09:36 device=0 own=['1113530'] other=[]
+[RUN 1] {'status': 'OK', 'exit_code': 0, 's': 63.428985834121704, 'peak_tensor_mb': 1362.958984375, 'peak_cache_mb': 1670.0, 'num_classes': 10, 'wall_s': 78.983315, 'gpu_status': 'GPU_CLEAN', 'other_pids': ''}
+
+[2026-12-15 20:09:38] CIFAR10 ConvNet ipc=1 batch_real=256 TC=off original repeat=2/2
+CMD: /home/yguo25/anaconda3/envs/t2cu13/bin/python /home/yguo25/MTT/mtt-distillation/DC/main_original.py --method DC --dataset CIFAR10 --model ConvNet --ipc 1 --batch_real 256 --batch_train 256 --init real --num_exp 1 --Iteration 349 --data_path /scratch/yguo25/files/mtt-distillation/dataset --save_path /home/yguo25/MTT/mtt-distillation/DC/idauto_1215200819_584251/results_kp1128jp/dc_qohucx61 --skip_eval --use-barrier --no-use-tc
+eval_it_pool:  [0]
+Files already downloaded and verified
+Files already downloaded and verified
+
+================== Exp 0 ==================
+ 
+Hyper-parameters: 
+ {'method': 'DC', 'dataset': 'CIFAR10', 'model': 'ConvNet', 'ipc': 1, 'eval_mode': 'S', 'num_exp': 1, 'num_eval': 20, 'epoch_eval_train': 300, 'Iteration': 349, 'lr_img': 0.1, 'lr_net': 0.01, 'batch_real': 256, 'batch_train': 256, 'init': 'real', 'dsa_strategy': 'None', 'data_path': '/scratch/yguo25/files/mtt-distillation/dataset', 'save_path': '/home/yguo25/MTT/mtt-distillation/DC/idauto_1215200819_584251/results_kp1128jp/dc_qohucx61', 'dis_metric': 'ours', 'Fuse': 2, 'fuse_mask_list': None, 'v_fuse': False, 'use_tc': False, 'use_barrier': True, 'split_fwd_barrier': False, 'skip_eval': True, 'AccTest': False, 'outer_loop': 1, 'inner_loop': 1, 'device': 'cuda', 'dsa_param': <utils_dc.ParamDiffAug object at 0x75000a920610>, 'dsa': False}
+Evaluation model pool:  ['ConvNet']
+class c = 0: 5000 real images
+class c = 1: 5000 real images
+class c = 2: 5000 real images
+class c = 3: 5000 real images
+class c = 4: 5000 real images
+class c = 5: 5000 real images
+class c = 6: 5000 real images
+class c = 7: 5000 real images
+class c = 8: 5000 real images
+class c = 9: 5000 real images
+real images channel 0, mean = -0.0000, std = 1.2211
+real images channel 1, mean = -0.0002, std = 1.2211
+real images channel 2, mean = 0.0002, std = 1.3014
+initialize synthetic data from random real images
+[2026-12-15 20:09:49] training begins
+[2026-12-15 20:09:49] iter = 0000, loss = 292.9524
+[2026-12-15 20:09:51] iter = 0010, loss = 273.2344
+[2026-12-15 20:09:53] iter = 0020, loss = 259.9725
+[2026-12-15 20:09:55] iter = 0030, loss = 251.3486
+[2026-12-15 20:09:57] iter = 0040, loss = 239.1274
+[2026-12-15 20:09:58] iter = 0050, loss = 231.8298
+[2026-12-15 20:10:00] iter = 0060, loss = 237.5325
+[2026-12-15 20:10:02] iter = 0070, loss = 219.3530
+[2026-12-15 20:10:04] iter = 0080, loss = 218.5042
+[2026-12-15 20:10:06] iter = 0090, loss = 218.4201
+[2026-12-15 20:10:08] iter = 0100, loss = 207.0326
+[2026-12-15 20:10:09] iter = 0110, loss = 214.3903
+[2026-12-15 20:10:11] iter = 0120, loss = 205.2440
+[2026-12-15 20:10:13] iter = 0130, loss = 207.3658
+[2026-12-15 20:10:15] iter = 0140, loss = 203.4807
+[2026-12-15 20:10:17] iter = 0150, loss = 201.3710
+[2026-12-15 20:10:19] iter = 0160, loss = 192.1510
+[2026-12-15 20:10:20] iter = 0170, loss = 190.8269
+[2026-12-15 20:10:22] iter = 0180, loss = 201.3545
+[2026-12-15 20:10:24] iter = 0190, loss = 192.7478
+[2026-12-15 20:10:26] iter = 0200, loss = 199.8927
+[2026-12-15 20:10:28] iter = 0210, loss = 193.6297
+[2026-12-15 20:10:30] iter = 0220, loss = 199.7832
+[2026-12-15 20:10:31] iter = 0230, loss = 186.2572
+[2026-12-15 20:10:33] iter = 0240, loss = 191.9106
+[2026-12-15 20:10:35] iter = 0250, loss = 190.4413
+[2026-12-15 20:10:37] iter = 0260, loss = 185.8509
+[2026-12-15 20:10:39] iter = 0270, loss = 196.0834
+[2026-12-15 20:10:41] iter = 0280, loss = 193.3767
+[2026-12-15 20:10:43] iter = 0290, loss = 189.6420
+[2026-12-15 20:10:45] iter = 0300, loss = 191.8976
+[2026-12-15 20:10:47] iter = 0310, loss = 182.7574
+[2026-12-15 20:10:49] iter = 0320, loss = 188.1370
+[2026-12-15 20:10:51] iter = 0330, loss = 186.6016
+[2026-12-15 20:10:52] iter = 0340, loss = 189.3362
+[2026-12-15 20:10:54] iter = 0350, loss = 189.5911
+------------TESTING FINISHED-------------
+Kernel time:  64.01372528076172
+峰值cache使用: 1670.0 MB
+峰值tensor使用: 1362.958984375 MB
+Evaluation skipped (skip_eval=True).
+
+GPU_SAMPLE 20:09:38 device=0 own=[] other=[]
+GPU_SAMPLE 20:09:40 device=0 own=[] other=[]
+GPU_SAMPLE 20:09:42 device=0 own=[] other=[]
+GPU_SAMPLE 20:09:44 device=0 own=[] other=[]
+GPU_SAMPLE 20:09:46 device=0 own=[] other=[]
+GPU_SAMPLE 20:09:48 device=0 own=[] other=[]
+GPU_SAMPLE 20:09:50 device=0 own=['1113915'] other=[]
+GPU_SAMPLE 20:09:52 device=0 own=['1113915'] other=[]
+GPU_SAMPLE 20:09:54 device=0 own=['1113915'] other=[]
+GPU_SAMPLE 20:09:56 device=0 own=['1113915'] other=[]
+GPU_SAMPLE 20:09:58 device=0 own=['1113915'] other=[]
+GPU_SAMPLE 20:10:00 device=0 own=['1113915'] other=[]
+GPU_SAMPLE 20:10:02 device=0 own=['1113915'] other=[]
+GPU_SAMPLE 20:10:04 device=0 own=['1113915'] other=[]
+GPU_SAMPLE 20:10:06 device=0 own=['1113915'] other=[]
+GPU_SAMPLE 20:10:09 device=0 own=['1113915'] other=[]
+GPU_SAMPLE 20:10:11 device=0 own=['1113915'] other=[]
+GPU_SAMPLE 20:10:13 device=0 own=['1113915'] other=[]
+GPU_SAMPLE 20:10:15 device=0 own=['1113915'] other=[]
+GPU_SAMPLE 20:10:17 device=0 own=['1113915'] other=[]
+GPU_SAMPLE 20:10:19 device=0 own=['1113915'] other=[]
+GPU_SAMPLE 20:10:21 device=0 own=['1113915'] other=[]
+GPU_SAMPLE 20:10:23 device=0 own=['1113915'] other=[]
+GPU_SAMPLE 20:10:25 device=0 own=['1113915'] other=[]
+GPU_SAMPLE 20:10:27 device=0 own=['1113915'] other=[]
+GPU_SAMPLE 20:10:29 device=0 own=['1113915'] other=[]
+GPU_SAMPLE 20:10:31 device=0 own=['1113915'] other=[]
+GPU_SAMPLE 20:10:33 device=0 own=['1113915'] other=[]
+GPU_SAMPLE 20:10:35 device=0 own=['1113915'] other=[]
+GPU_SAMPLE 20:10:37 device=0 own=['1113915'] other=[]
+GPU_SAMPLE 20:10:39 device=0 own=['1113915'] other=[]
+GPU_SAMPLE 20:10:41 device=0 own=['1113915'] other=[]
+GPU_SAMPLE 20:10:43 device=0 own=['1113915'] other=[]
+GPU_SAMPLE 20:10:45 device=0 own=['1113915'] other=[]
+GPU_SAMPLE 20:10:47 device=0 own=['1113915'] other=[]
+GPU_SAMPLE 20:10:49 device=0 own=['1113915'] other=[]
+GPU_SAMPLE 20:10:51 device=0 own=['1113915'] other=[]
+GPU_SAMPLE 20:10:53 device=0 own=['1113915'] other=[]
+GPU_SAMPLE 20:10:55 device=0 own=[] other=[]
+[RUN 2] {'status': 'OK', 'exit_code': 0, 's': 64.01372528076172, 'peak_tensor_mb': 1362.958984375, 'peak_cache_mb': 1670.0, 'num_classes': 10, 'wall_s': 77.094646, 'gpu_status': 'GPU_CLEAN', 'other_pids': ''}
+[MEAN] CIFAR10 ConvNet ipc=1 batch_real=256 TC=off original status=OK selected_s=63.7213555574 full_kernel_s=63.7213555574 peak_tensor_mb=1362.95898438 GPU_CLEAN

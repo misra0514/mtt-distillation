@@ -1,0 +1,106 @@
+
+[2026-12-15 20:10:55] CIFAR10 ConvNet ipc=1 batch_real=256 TC=on original repeat=1/2
+CMD: /home/yguo25/anaconda3/envs/t2cu13/bin/python /home/yguo25/MTT/mtt-distillation/DC/main_original.py --method DC --dataset CIFAR10 --model ConvNet --ipc 1 --batch_real 256 --batch_train 256 --init real --num_exp 1 --Iteration 349 --data_path /scratch/yguo25/files/mtt-distillation/dataset --save_path /home/yguo25/MTT/mtt-distillation/DC/idauto_1215200819_584251/results_kp1128jp/dc_rrfr3rs_ --skip_eval --use-barrier --use-tc
+eval_it_pool:  [0]
+Files already downloaded and verified
+Files already downloaded and verified
+
+================== Exp 0 ==================
+ 
+Hyper-parameters: 
+ {'method': 'DC', 'dataset': 'CIFAR10', 'model': 'ConvNet', 'ipc': 1, 'eval_mode': 'S', 'num_exp': 1, 'num_eval': 20, 'epoch_eval_train': 300, 'Iteration': 349, 'lr_img': 0.1, 'lr_net': 0.01, 'batch_real': 256, 'batch_train': 256, 'init': 'real', 'dsa_strategy': 'None', 'data_path': '/scratch/yguo25/files/mtt-distillation/dataset', 'save_path': '/home/yguo25/MTT/mtt-distillation/DC/idauto_1215200819_584251/results_kp1128jp/dc_rrfr3rs_', 'dis_metric': 'ours', 'Fuse': 2, 'fuse_mask_list': None, 'v_fuse': False, 'use_tc': True, 'use_barrier': True, 'split_fwd_barrier': False, 'skip_eval': True, 'AccTest': False, 'outer_loop': 1, 'inner_loop': 1, 'device': 'cuda', 'dsa_param': <utils_dc.ParamDiffAug object at 0x7176553715e0>, 'dsa': False}
+Evaluation model pool:  ['ConvNet']
+class c = 0: 5000 real images
+class c = 1: 5000 real images
+class c = 2: 5000 real images
+class c = 3: 5000 real images
+class c = 4: 5000 real images
+class c = 5: 5000 real images
+class c = 6: 5000 real images
+class c = 7: 5000 real images
+class c = 8: 5000 real images
+class c = 9: 5000 real images
+real images channel 0, mean = -0.0000, std = 1.2211
+real images channel 1, mean = -0.0002, std = 1.2211
+real images channel 2, mean = 0.0002, std = 1.3014
+initialize synthetic data from random real images
+[2026-12-15 20:11:06] training begins
+[2026-12-15 20:11:07] iter = 0000, loss = 295.9700
+[2026-12-15 20:11:08] iter = 0010, loss = 270.3232
+[2026-12-15 20:11:10] iter = 0020, loss = 254.4739
+[2026-12-15 20:11:11] iter = 0030, loss = 256.1193
+[2026-12-15 20:11:13] iter = 0040, loss = 249.3399
+[2026-12-15 20:11:14] iter = 0050, loss = 238.6010
+[2026-12-15 20:11:16] iter = 0060, loss = 226.2134
+[2026-12-15 20:11:18] iter = 0070, loss = 221.8521
+[2026-12-15 20:11:19] iter = 0080, loss = 221.5965
+[2026-12-15 20:11:21] iter = 0090, loss = 213.6709
+[2026-12-15 20:11:22] iter = 0100, loss = 207.1876
+[2026-12-15 20:11:24] iter = 0110, loss = 205.8416
+[2026-12-15 20:11:25] iter = 0120, loss = 209.5172
+[2026-12-15 20:11:27] iter = 0130, loss = 209.4541
+[2026-12-15 20:11:28] iter = 0140, loss = 203.1401
+[2026-12-15 20:11:30] iter = 0150, loss = 207.2866
+[2026-12-15 20:11:31] iter = 0160, loss = 199.5231
+[2026-12-15 20:11:33] iter = 0170, loss = 196.4009
+[2026-12-15 20:11:34] iter = 0180, loss = 208.1571
+[2026-12-15 20:11:36] iter = 0190, loss = 197.9758
+[2026-12-15 20:11:37] iter = 0200, loss = 192.3445
+[2026-12-15 20:11:39] iter = 0210, loss = 193.5393
+[2026-12-15 20:11:40] iter = 0220, loss = 187.4627
+[2026-12-15 20:11:42] iter = 0230, loss = 184.5507
+[2026-12-15 20:11:43] iter = 0240, loss = 192.3497
+[2026-12-15 20:11:45] iter = 0250, loss = 193.6993
+[2026-12-15 20:11:46] iter = 0260, loss = 192.0652
+[2026-12-15 20:11:48] iter = 0270, loss = 192.8441
+[2026-12-15 20:11:49] iter = 0280, loss = 196.2381
+[2026-12-15 20:11:51] iter = 0290, loss = 191.7728
+[2026-12-15 20:11:52] iter = 0300, loss = 188.8097
+[2026-12-15 20:11:54] iter = 0310, loss = 184.4389
+[2026-12-15 20:11:55] iter = 0320, loss = 194.4902
+[2026-12-15 20:11:57] iter = 0330, loss = 189.0267
+[2026-12-15 20:11:58] iter = 0340, loss = 185.6378
+[2026-12-15 20:12:00] iter = 0350, loss = 185.4745
+------------TESTING FINISHED-------------
+Kernel time:  52.17474937438965
+峰值cache使用: 1546.0 MB
+峰值tensor使用: 1168.791015625 MB
+Evaluation skipped (skip_eval=True).
+
+GPU_SAMPLE 20:10:55 device=0 own=[] other=[]
+GPU_SAMPLE 20:10:57 device=0 own=[] other=[]
+GPU_SAMPLE 20:10:59 device=0 own=[] other=[]
+GPU_SAMPLE 20:11:01 device=0 own=[] other=[]
+GPU_SAMPLE 20:11:03 device=0 own=[] other=[]
+GPU_SAMPLE 20:11:05 device=0 own=[] other=[]
+GPU_SAMPLE 20:11:07 device=0 own=['1115104'] other=[]
+GPU_SAMPLE 20:11:09 device=0 own=['1115104'] other=[]
+GPU_SAMPLE 20:11:11 device=0 own=['1115104'] other=[]
+GPU_SAMPLE 20:11:13 device=0 own=['1115104'] other=[]
+GPU_SAMPLE 20:11:15 device=0 own=['1115104'] other=[]
+GPU_SAMPLE 20:11:18 device=0 own=['1115104'] other=[]
+GPU_SAMPLE 20:11:20 device=0 own=['1115104'] other=[]
+GPU_SAMPLE 20:11:22 device=0 own=['1115104'] other=[]
+GPU_SAMPLE 20:11:24 device=0 own=['1115104'] other=[]
+GPU_SAMPLE 20:11:26 device=0 own=['1115104'] other=[]
+GPU_SAMPLE 20:11:28 device=0 own=['1115104'] other=[]
+GPU_SAMPLE 20:11:30 device=0 own=['1115104'] other=[]
+GPU_SAMPLE 20:11:32 device=0 own=['1115104'] other=[]
+GPU_SAMPLE 20:11:34 device=0 own=['1115104'] other=[]
+GPU_SAMPLE 20:11:36 device=0 own=['1115104'] other=[]
+GPU_SAMPLE 20:11:38 device=0 own=['1115104'] other=[]
+GPU_SAMPLE 20:11:40 device=0 own=['1115104'] other=[]
+GPU_SAMPLE 20:11:42 device=0 own=['1115104'] other=[]
+GPU_SAMPLE 20:11:44 device=0 own=['1115104'] other=[]
+GPU_SAMPLE 20:11:46 device=0 own=['1115104'] other=[]
+GPU_SAMPLE 20:11:48 device=0 own=['1115104'] other=[]
+GPU_SAMPLE 20:11:50 device=0 own=['1115104'] other=[]
+GPU_SAMPLE 20:11:52 device=0 own=['1115104'] other=[]
+GPU_SAMPLE 20:11:54 device=0 own=['1115104'] other=[]
+GPU_SAMPLE 20:11:56 device=0 own=['1115104'] other=[]
+GPU_SAMPLE 20:11:58 device=0 own=['1115104'] other=[]
+GPU_SAMPLE 20:12:00 device=0 own=['1115104'] other=[]
+[RUN 1] {'status': 'OK', 'exit_code': 0, 's': 52.17474937438965, 'peak_tensor_mb': 1168.791015625, 'peak_cache_mb': 1546.0, 'num_classes': 10, 'wall_s': 65.583882, 'gpu_status': 'GPU_CLEAN', 'other_pids': ''}
+
+[2026-12-15 20:12:01] CIFAR10 ConvNet ipc=1 batch_real=256 TC=on original repeat=2/2
+CMD: /home/yguo25/anaconda3/envs/t2cu13/bin/python /home/yguo25/MTT/mtt-distillation/DC/main_original.py --method DC --dataset CIFAR10 --model ConvNet --ipc 1 --batch_real 256 --batch_train 256 --init real --num_exp 1 --Iteration 349 --data_path /scratch/yguo25/files/mtt-distillation/dataset --save_path /home/yguo25/MTT/mtt-distillation/DC/idauto_1215200819_584251/results_kp1128jp/dc_kho3fgf5 --skip_eval --use-barrier --use-tc

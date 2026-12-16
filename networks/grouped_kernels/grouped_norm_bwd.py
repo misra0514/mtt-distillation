@@ -38,7 +38,8 @@ def _row_backward(X, DY, OUT, GAMMA, DX, DG, DB, PG, PB,
                   B: tl.constexpr, C: tl.constexpr, ROWS: tl.constexpr,
                   HW: tl.constexpr, EPS: tl.constexpr,
                   R: tl.constexpr, S: tl.constexpr,
-                  VFUSE: tl.constexpr = True):
+                  VFUSE: tl.constexpr = True,
+                  ADD_DX=None, HAS_ADD_DX: tl.constexpr = False):
     row = tl.program_id(0) * R + tl.arange(0, R)
     col = tl.arange(0, S)
     valid = (row[:, None] < ROWS) & (col[None, :] < HW)
@@ -63,6 +64,8 @@ def _row_backward(X, DY, OUT, GAMMA, DX, DG, DB, PG, PB,
     gamma = tl.load(GAMMA + affine, row < ROWS, other=0).to(tl.float32)
     dx = (dy - sb[:, None] / HW - xhat * (sg[:, None] / HW))
     dx = dx * (gamma * rstd)[:, None]
+    if HAS_ADD_DX:
+        dx += tl.load(ADD_DX + offset, valid, other=0.)
     tl.store(DX + offset, dx, valid)
     if B == 1:
         tl.store(DG + affine, sg, row < ROWS)
@@ -138,6 +141,12 @@ def _validate(x, weight, output, grad_output, eps, vfuse=True):
     return g, gb // g, c, h * w
 
 
+def _validate_add_dx(x, add_dx):
+    if (add_dx.shape != x.shape or add_dx.device != x.device
+            or add_dx.dtype != torch.float32 or add_dx.layout != torch.strided):
+        raise ValueError('add_dx must be a dense FP32 tensor with the same shape and device as x')
+
+
 def _allocate(x, weight, g, b, c):
     dx = torch.empty_like(x)
     dg = torch.empty_like(weight)
@@ -148,16 +157,16 @@ def _allocate(x, weight, g, b, c):
 
 
 def _launch_rows(x, weight, output, grad_output, buffers, g, b, c, hw, eps, rows,
-                 num_warps=4, vfuse=True):
+                 num_warps=4, vfuse=True, add_dx=None):
     if hw > 4096:
         _large.backward(x, weight, output, grad_output, buffers, b, c, hw, eps,
-                        vfuse=vfuse)
+                        vfuse=vfuse, add_dx=add_dx)
         return
     dx, dg, db, pg, pb = buffers
     _row_backward[(triton.cdiv(g * b * c, rows),)](
         x, grad_output, x if output is None else output, weight, dx, dg, db, pg, pb,
         b, c, g * b * c, hw, eps, rows, triton.next_power_of_2(hw),
-        VFUSE=vfuse, num_warps=num_warps,
+        VFUSE=vfuse, ADD_DX=add_dx, HAS_ADD_DX=add_dx is not None, num_warps=num_warps,
     )
 
 
@@ -169,7 +178,8 @@ def _launch_reduce(buffers, g, b, c):
                                               num_warps=4)
 
 
-def _run(x, weight, output, grad_output, eps, rows, num_warps=4, vfuse=True):
+def _run(x, weight, output, grad_output, eps, rows, num_warps=4, vfuse=True,
+         add_dx=None):
     g, b, c, hw = _validate(x, weight, output, grad_output, eps, vfuse)
     if rows not in (1, 4, 8) or num_warps not in (1, 2, 4):
         raise ValueError('rows must be 1/4/8 and num_warps must be 1/2/4')
@@ -177,14 +187,16 @@ def _run(x, weight, output, grad_output, eps, rows, num_warps=4, vfuse=True):
         raise ValueError('Explicit tiling candidates require H*W<=256')
     with torch.cuda.device(x.device):
         buffers = _allocate(x, weight, g, b, c)
+        if add_dx is not None:
+            add_dx = add_dx.contiguous()
         _launch_rows(x, weight, output, grad_output, buffers, g, b, c, hw, eps,
-                     rows, num_warps, vfuse)
+                     rows, num_warps, vfuse, add_dx=add_dx)
         _launch_reduce(buffers, g, b, c)
     return buffers[:3]
 
 
 def grouped_instancenorm_bwd(x, weight, output, grad_output, vfuse=True, eps=1e-5,
-                              *, rows=1, num_warps=4, v_fuse=None):
+                              *, rows=1, num_warps=4, v_fuse=None, add_dx=None):
     """Return dX=[G*B,C,H,W], dweight/dbias=[G*C]; no layout conversion.
 
     G is inferred from weight.numel()/C; the leading input index is g*B+b.
@@ -194,6 +206,9 @@ def grouped_instancenorm_bwd(x, weight, output, grad_output, vfuse=True, eps=1e-
     output is required in both modes; grad_output is never modified in place.
     For norm without ReLU, call grouped_instancenorm_only_bwd instead.
     The legacy keyword v_fuse, when supplied, overrides vfuse.
+    add_dx is an optional FP32 residual with x's shape and device. It is added
+    to dX at the final Triton store with vfuse=True, or in place after backward
+    with vfuse=False. A strided residual is made contiguous for the fused path.
     FP32 contiguous CUDA, H*W >= 2; first backward only.
     H*W>4096 uses bounded spatial tiles; <=4096 keeps the tested v3 kernels.
     Default row computation (rows=1, num_warps=4) preserves v1.
@@ -204,15 +219,21 @@ def grouped_instancenorm_bwd(x, weight, output, grad_output, vfuse=True, eps=1e-
         vfuse = v_fuse
     if not isinstance(vfuse, bool):
         raise TypeError('vfuse must be bool')
+    if add_dx is not None:
+        _validate_add_dx(x, add_dx)
     if vfuse:
-        return _run(x, weight, output, grad_output, eps, rows, num_warps, True)
+        return _run(x, weight, output, grad_output, eps, rows, num_warps, True,
+                    add_dx=add_dx)
     # The unfused path still requires the saved ReLU output. Validate before
     # launching the separate mask kernel; never mask the caller's dY in place.
     _validate(x, weight, output, grad_output, eps, vfuse=True)
     with torch.cuda.device(x.device):
         grad_norm = _mask_relu(output, grad_output)
-        return grouped_instancenorm_only_bwd(
+        dx, dg, db = grouped_instancenorm_only_bwd(
             x, weight, grad_norm, eps, rows=rows, num_warps=num_warps)
+        if add_dx is not None:
+            dx.add_(add_dx)
+    return dx, dg, db
 
 
 def grouped_instancenorm_only_bwd(x, weight, grad_output, eps=1e-5,
@@ -227,10 +248,10 @@ def grouped_instancenorm_only_bwd(x, weight, grad_output, eps=1e-5,
 
 
 def grouped_instancenorm_bwd_rows4(x, weight, output, grad_output, eps=1e-5,
-                                   *, vfuse=True):
+                                   *, vfuse=True, add_dx=None):
     """Explicit candidate: same algorithm, four spatial planes per program."""
     return grouped_instancenorm_bwd(
-        x, weight, output, grad_output, vfuse=vfuse, eps=eps, rows=4)
+        x, weight, output, grad_output, vfuse=vfuse, eps=eps, rows=4, add_dx=add_dx)
 
 
 # User-provided two-stage/atomic reference. Kept as a separate old-layout path.
@@ -258,7 +279,8 @@ def _reference_stats(X, mean_ptr, rstd_ptr, stride_n, stride_c, C, HW,
 @triton.jit
 def _reference_backward(dY, X, gamma, out_ptr, mean_ptr, rstd_ptr,
                         dX, dgamma, dbeta, stride_n, stride_c, C, HW,
-                        BLOCK_SIZE: tl.constexpr, VFUSE: tl.constexpr = True):
+                        BLOCK_SIZE: tl.constexpr, VFUSE: tl.constexpr = True,
+                        ADD_DX=None, HAS_ADD_DX: tl.constexpr = False):
     n = tl.program_id(0)
     c = tl.program_id(1)
     idx_offset = n * stride_n + c * stride_c
@@ -293,16 +315,20 @@ def _reference_backward(dY, X, gamma, out_ptr, mean_ptr, rstd_ptr,
             dy = tl.where(outv > 0., dy, 0.)
         xhat = (x - mean) * rstd
         dx = rstd * (g * dy - term2 - term3 * xhat)
+        if HAS_ADD_DX:
+            dx += tl.load(ADD_DX + idx_offset + idx, mask, other=0.)
         tl.store(dX + idx_offset + idx, dx, mask=mask)
 
 
 def reference_instancenorm_relu_bwd(x, gamma, grad_output, out, eps=1e-5,
-                                    *, vfuse=True):
-    """Old layout x=[B,G*C,H,W], gamma=[G*C]; both modes include ReLU bwd."""
+                                    *, vfuse=True, add_dx=None):
+    """Old layout x=[B,G*C,H,W], gamma=[G*C]; add_dx targets the dX store."""
     if not isinstance(vfuse, bool):
         raise TypeError('vfuse must be bool')
     if out is None:
         raise ValueError('Both vfuse modes require the saved post-ReLU output')
+    if add_dx is not None:
+        _validate_add_dx(x, add_dx)
     n, c, h, w = x.shape
     hw = h * w
     x_flat = x.contiguous().view(n, c, hw)
@@ -311,6 +337,7 @@ def reference_instancenorm_relu_bwd(x, gamma, grad_output, out, eps=1e-5,
     with torch.cuda.device(x.device):
         if not vfuse:
             dy_flat = _mask_relu(out_flat, dy_flat)
+        fused_add = add_dx.contiguous() if vfuse and add_dx is not None else None
         mean = torch.empty((n * c,), device=x.device, dtype=torch.float32)
         rstd = torch.empty_like(mean)
         dx = torch.empty_like(x_flat, dtype=torch.float32)
@@ -320,8 +347,12 @@ def reference_instancenorm_relu_bwd(x, gamma, grad_output, out, eps=1e-5,
                                 eps=eps, BLOCK_SIZE=256)
         _reference_backward[(n, c)](dy_flat, x_flat, gamma, out_flat, mean, rstd,
                                     dx, dg, db, c * hw, hw, c, hw,
-                                    BLOCK_SIZE=256, VFUSE=vfuse)
-    return dx.view(n, c, h, w), dg, db
+                                    BLOCK_SIZE=256, VFUSE=vfuse, ADD_DX=fused_add,
+                                    HAS_ADD_DX=fused_add is not None)
+        dx = dx.view(n, c, h, w)
+        if add_dx is not None and not vfuse:
+            dx.add_(add_dx)
+    return dx, dg, db
 
 
 def to_old(x, g):
