@@ -19,4 +19,6 @@ test_layout/*
 s under test_layout
 /test_layout/**/*.txt
 id[0-9][0-9]_*/
+id[0-9]_*/
+DC/id[0-9][0-9]_*/
 slurm*

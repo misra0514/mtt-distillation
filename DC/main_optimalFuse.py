@@ -14,7 +14,7 @@ Complete supplied Stage13/Stage24 provider:
         --use-barrier --split-fwd-barrier
 
 Conv24 uses the separate flexconv24 entry over the existing grouped_conv_bwd
-launchers. Native paths write preallocated outputs; Torch paths retain their
+launchers. Native paths write preallocated outpu。ts; Torch paths retain their
 native output allocation and copy to the supplied buffers.
 The final Conv bwd2 correction is added externally in steady-state and drain.
 
@@ -473,7 +473,7 @@ def _parse_bool(value):
 
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--fusion-ops', default=None,
+    parser.add_argument('--fusion-ops', default='triton',
                         help='triton (complete supplied provider), reference, or module:factory')
     parser.add_argument('--kernel-package', default='networks.grouped_kernels',
                         help='package containing the supplied kernels, e.g. networks.grouped_kernels')
@@ -654,7 +654,7 @@ def _evaluate_and_save_preview(image_syn, label_syn, testloader, args, model_eva
             _, _, acc = evaluate_synset(it_eval, net_eval, image_syn.detach().clone(),
                                        label_syn.detach().clone(), testloader, args)
             accs.append(acc)
-        print(f'[EVAL] model={model_eval} iter={iteration} mean={np.mean(accs):.4f} std={np.std(accs):.4f}')
+        # print(f'[EVAL] model={model_eval} iter={iteration} mean={np.mean(accs):.4f} std={np.std(accs):.4f}')
         if final:
             accs_all_exps[model_eval].extend(accs)
     visual = image_syn.detach().cpu().clone()

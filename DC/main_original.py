@@ -295,8 +295,8 @@ def main():
                     peak_reserved = max(peak_reserved, torch.cuda.max_memory_reserved())
                     peak_allocated = max(peak_allocated, torch.cuda.max_memory_allocated())
                 total_time += time.time() - total_start
-            if it%10 == 0:
-                print('%s iter = %04d, loss = %.4f' % (get_time(), it, loss_avg))
+            # if it%10 == 0:
+                # print('%s iter = %04d, loss = %.4f' % (get_time(), it, loss_avg))
 
             if it == final_iteration: # only record the final results
                 data_save.append([copy.deepcopy(image_syn.detach().cpu()), copy.deepcopy(label_syn.detach().cpu())])
